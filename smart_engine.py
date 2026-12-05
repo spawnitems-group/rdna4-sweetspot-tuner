@@ -54,6 +54,12 @@ PRESETS = {
                    "rounds": 6, "backoff_mv": 4, "refine_step": 2},
 }
 MAX_HOTSPOT_C = 94.0
+# v3.5.27 (Reddit yaagocruuz1, compact RX 9070 XT Reaper / Zero-RPM & FanControl ramp-up): brief 2-3 s spikes
+# at the start of a sudden full-load test happen before fans finish spinning up. Allow a 6 s ramp-up grace window
+# at 94-99 °C (5 consecutive hits ~3.5 s), steady-state 3 hits (~2.0 s), while keeping an immediate hard cutoff
+# at HARD_HOTSPOT_C (100 °C, 2 hits ~1.4 s — still 10 °C below RDNA 4 TjMax).
+HARD_HOTSPOT_C = 100.0
+FAN_RAMP_GRACE_S = 6.0
 # v3.5.8 "hot testing" (owner 23:22: components must be hot for the whole test, zero VRAM errors for users). Real log
 # 23:03: the VRAM steps ran at ~45 W with a cold card, and the warm bandwidth then fell 665 -> 656 GB/s at the edge
 # found cold. Every phase is now preheated to the thermal plateau and the VRAM test heats continuously (rdna4_stress 1.8).
@@ -127,6 +133,9 @@ def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=8
         log(f"Minute {m}/{minutes}: {'[X] ' + str(err) + ' pattern errors' if err else 'no errors'} | {bw:.1f} GB/s"
             + (f" ({-drop:+.1f} % vs. minute 1)" if m > 1 and bw else "") + (f" | PCIe errors {d.get('pcie_errors')}" if d.get("pcie_errors") else ""))
         if err or d.get("device_lost") or d.get("hang"):
+            ok = False; break
+        if strict_bw and m >= 2 and bw and bws and drop > VRAM_SOAK_DROP_PCT:
+            log(f"[X] Minute {m}: bandwidth fell by {drop:.1f} % vs. minute 1 (GDDR6 ECC retries) – stopping early.")
             ok = False; break
         if reset_since is not None:
             try:
@@ -374,6 +383,7 @@ class SmartEngine:
         reader.start()
         thermal = False
         hot_hits = 0
+        hard_hits = 0
         limit = seconds + 90
         while proc.poll() is None:
             if self.stopped():
@@ -392,9 +402,12 @@ class SmartEngine:
             if hot:
                 tele["hots"].append(hot)
             self.report()
-            # v3.5.14: two readings in a row (~0.6 s apart) – one bogus sensor spike must not stop a test
+            # v3.5.27: hard immediate cutoff at >= 100 °C (2 hits ~1.4 s); at 94-99 °C allow a 6 s fan ramp-up
+            # grace window (5 hits ~3.5 s) so Zero-RPM / FanControl curves can spin up, then 3 hits (~2.0 s) steady-state.
+            hard_hits = hard_hits + 1 if hot >= HARD_HOTSPOT_C else 0
             hot_hits = hot_hits + 1 if hot >= MAX_HOTSPOT_C else 0
-            if hot_hits >= 2:
+            need_hits = 5 if (time.time() - t0) < FAN_RAMP_GRACE_S else 3
+            if hard_hits >= 2 or hot_hits >= need_hits:
                 thermal = True
                 proc.kill()
                 break
@@ -858,17 +871,34 @@ class SmartEngine:
         self.enter("vram")
         vram = self.search_vram() if self.vram_oc else self.base_vram
         stop = type("S", (), {"is_set": lambda _s: self.stopped()})()
+        extra_stress = []
+        if self.pci_bus is not None:
+            extra_stress += ["--pci-bus", str(self.pci_bus)]
+            if self.gpu_name and self.gpu_name not in ("GPU", "SIM"):
+                extra_stress += ["--gpu-name", str(self.gpu_name)]
+
+        def _run_marked_vram(m_dur):
+            if vram > self.base_vram:
+                self.save_profile(probe={"uv": 0, "vram": int(vram), "test": "vram_only",
+                                         "t": time.strftime("%Y-%m-%d %H:%M"), "ts": int(time.time())})
+            try:
+                return manual_vram_test(self.work_dir, m_dur, self.log, self.p.smart_driver_reset_since, stop,
+                                        strict_bw=True, extra_args=extra_stress)
+            finally:
+                if vram > self.base_vram:
+                    self.save_profile(probe=None)
+
         self.enter("harden")
         self.apply(0, vram)
         self.preheat("VRAM test")
-        ok = manual_vram_test(self.work_dir, mins, self.log, self.p.smart_driver_reset_since, stop, strict_bw=True)
+        ok = _run_marked_vram(mins)
         while not ok and not self.stopped() and vram > self.base_vram:
             vram = max(self.base_vram, vram - 25)
             self.log(f"    -> VRAM test failed – trying {vram} MHz (2 min).")
             self.p.smart_reset()
             self.apply(0, vram)
             self.preheat("VRAM test")
-            ok = manual_vram_test(self.work_dir, 2, self.log, self.p.smart_driver_reset_since, stop, strict_bw=True)
+            ok = _run_marked_vram(2)
         if self.stopped():
             self.result = {"reason": "stopped"}
             return None
@@ -1059,9 +1089,25 @@ class SmartEngine:
                 r2 = self.run("vram", VRAM_STEP_S, ["--fill", 50])
                 if r2["verdict"] != "pass":
                     self.log(f"VRAM {f} MHz (repeat): [X] {self.short(r2)}")
+                    if self.vram_hard_edge(f, r2, good):
+                        self.apply(core, good)
+                        bad = None
+                    else:
+                        bad = f
+                    break
+                bw2 = r2.get("vram_gbps", 0)
+                retry_spread = abs(bw - bw2)
+                # v3.5.27 (Reddit NumbaWanAndDone, RX 9070 XT Pulse): 2818 MHz dipped 699.0 -> 691.8 GB/s then
+                # bounced to 700.7 GB/s on repeat (8.9 GB/s spread vs 0.5 GB/s baseline) – classic GDDR6 ECC retry
+                # jitter; taking max() called 2818 clean and black-screened full-fill at 2793 MHz. Treat wild retry
+                # jitter as an unstable ECC boundary instead of accepting the step as clean.
+                jitter_lim = max(6.0, spread * 4.0, best_bw * 0.01)
+                if retry_spread > jitter_lim:
+                    self.log(f"    -> {f} MHz: bandwidth unstable on repeat ({bw:.1f} vs {bw2:.1f} GB/s, "
+                             f"spread {retry_spread:.1f} GB/s – GDDR6 ECC retries); stopping below {f} MHz.")
                     bad = f
                     break
-                bw = max(bw, r2.get("vram_gbps", 0))
+                bw = max(bw, bw2)
             bw_at[f] = bw
             if bw >= best_bw - tol:
                 best_bw, good, drops = max(best_bw, bw), f, 0
@@ -1109,8 +1155,14 @@ class SmartEngine:
                 self.log(f"[OK] {final} MHz confirmed at {r.get('vram_gb', 0):.1f} GB filled ({self.short(r)}).")
                 confirmed = True
                 break
-            self.log(f"    -> {final} MHz failed at {self.cfg['vram_fill']} % fill ({self.short(r)}) -> {final - 10} MHz")
-            final = max(self.base_vram, final - 10)
+            step_down = 10
+            if (r.get("collapse") or r["verdict"] == "crash") and final > self.base_vram:
+                step_down = 25
+                self.vram_hard_edge(final, r, max(self.base_vram, final - step_down))
+            self.log(f"    -> {final} MHz failed at {self.cfg['vram_fill']} % fill ({self.short(r)}) -> {max(self.base_vram, final - step_down)} MHz")
+            if final <= self.base_vram:
+                break
+            final = max(self.base_vram, final - step_down)
         if not confirmed:
             self.log("[!] VRAM overclock could not be confirmed at full fill -> factory memory clock.")
             final = self.base_vram
@@ -1303,7 +1355,7 @@ class SmartEngine:
                 self.log("    -> fan curve back to normal.")
 
     def _harden_rounds(self, uv, vram, cfg):
-        rnd, extra = 0, 0
+        rnd, extra, pl_steps = 0, 0, 0
         while rnd < cfg["rounds"] + extra:
             rnd += 1
             if self.stopped():
@@ -1354,19 +1406,37 @@ class SmartEngine:
                 self.log(f"[OK] Hardening round {rnd} passed – zero errors under every load pattern.")
                 return uv, vram
             if verdict == "thermal":
-                # v3.5.12 (Reddit, scottieboy44: Balanced/Standard ended "NOT STABLE" only because the hotspot reached the
-                # limit in the hardening; Quiet & cool / Safest then passed): heat is a cooling limit, not an instability.
-                # Cool down, fans to full speed for this check, repeat the SAME round once (no back-off).
-                if not extra and hasattr(self.p, "smart_fan_boost") and self.p.smart_fan_boost(True):
+                # v3.5.12 (Reddit, scottieboy44): heat is a cooling limit, not an instability.
+                # 1) First hit: cool down, fans to full speed for this check, repeat the SAME round once (no back-off).
+                if not getattr(self, "_harden_fans", False) and hasattr(self.p, "smart_fan_boost") and self.p.smart_fan_boost(True):
                     self._fans_boosted = self._fans_boosted_used = self._harden_fans = True
-                    extra = 1
+                    extra += 1
                     self.log(f"[!] Hotspot reached the tuner's limit ({MAX_HOTSPOT_C:.0f} °C) during hardening – a cooling limit, "
                              "not an instability. Cooling down and repeating this round with the fans at full speed...")
                     self.p.smart_cooldown(60.0, 90)
                     continue
+                # 2) v3.5.27 (Reddit yaagocruuz1, compact RX 9070 XT Reaper on Max FPS + Safest): if auto power limit
+                # is active and the card STILL hits the thermal limit during hardening, step the power limit down by 5 %
+                # until the cooler can hold it instead of throwing away a 25-min run with "TOO HOT TO VERIFY".
+                pl_floor = -10 if (self.goal or {}).get("pl_mode") == "up" else -30
+                if self.power_mode == "auto" and pl_steps < 4 and int(self.power) > pl_floor:
+                    new_pl = max(pl_floor, int(self.power) - 5)
+                    if self.p.smart_set_power(new_pl):
+                        pl_steps += 1
+                        extra += 1
+                        old_pl = int(self.power)
+                        self.power = new_pl
+                        if isinstance(self.pl_result, dict):
+                            self.pl_result = dict(self.pl_result, pct=new_pl, thermal_stepdown=True)
+                        else:
+                            self.pl_result = {"pct": new_pl, "pwr0": 0, "pwr": 0, "loss": 0.0, "thermal": True, "thermal_stepdown": True}
+                        self.log(f"[!] Hotspot still reached {MAX_HOTSPOT_C:.0f} °C at {old_pl:+d} % power limit – stepping power limit "
+                                 f"down to {new_pl:+d} % so the cooler can hold it, cooling down and re-testing...")
+                        self.p.smart_cooldown(60.0, 90)
+                        continue
                 self.too_hot = True
                 self.log(f"[!] Hotspot reached the tuner's limit ({MAX_HOTSPOT_C:.0f} °C) during hardening"
-                         + (" even with the fans at full speed" if extra else "") + " – the values could not be verified. "
+                         + (" even with the fans at full speed" if getattr(self, "_harden_fans", False) else "") + " – the values could not be verified. "
                          "This is a cooling limit, not an instability: improve airflow, or pick Quiet & cool (less power, "
                          "less heat), then re-run.")
                 return None

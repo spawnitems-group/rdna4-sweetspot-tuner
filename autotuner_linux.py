@@ -1171,6 +1171,8 @@ WantedBy=multi-user.target
             if resd:
                 smart_used = True
                 self.clock_cap, self.cap_mhz = resd.get("cap"), int(resd.get("cap_mhz") or 0)
+                if resd.get("power") is not None:
+                    self.power_limit = int(resd["power"])
                 self.pl_result = eng.pl_result
                 self.state["ai_verified"] = bool(eng.cfg.get("ai_s"))
                 self.state["best_stable_uv_mv"] = resd["uv"]
@@ -1390,9 +1392,10 @@ WantedBy=multi-user.target
         if self.pl_result:
             r = self.pl_result
             self.log(f" Power limit : {r['pct']:+d} % (auto, {self.goal_mode}) - "
-                     + ("card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
+                     + ("stepped down during hardening to stay below 94 C" if r.get("thermal_stepdown") else
+                        "card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
                         f"{r.get('pwr0', 0)} W -> {r.get('pwr', 0)} W, speed {float(r.get('loss') or 0):+.1f} %"))
-            if not r.get("thermal") and "uv" in r and final_uv - int(r["uv"]) >= 10:     # v3.5.23, see autotuner.py
+            if not r.get("thermal") and not r.get("thermal_stepdown") and "uv" in r and final_uv - int(r["uv"]) >= 10:     # v3.5.23, see autotuner.py
                 self.log(f"               (measured during the search at {int(r['uv'])} mV – the final voltage is "
                          f"{final_uv - int(r['uv'])} mV higher, see the summary line for the result)")
         if smart_used:

@@ -741,9 +741,9 @@ class RDNA4AutoTuner:
         res = self._call_bridge(args, quiet)
         # v3.5.7 (reported by Kad-ffs): "--reset" also resets the fan curve, and the saved curve was only put back at the
         # very end – during tuning the card ran on the factory fan curve despite "Keep fan curve" (thermal cutoffs).
-        # Now the user's curve is re-applied after EVERY reset.
+        # Now the active curve (fan boost if active, else the user's curve) is re-applied after EVERY reset.
         if args and args[0] == "--reset" and not getattr(self, "_final_reset", False):
-            fa = self.fan_args() if getattr(self, "fan_cfg", None) else None
+            fa = getattr(self, "_boost_fan_args", None) or (self.fan_args() if getattr(self, "fan_cfg", None) else None)
             if fa:
                 self._call_bridge(["--set-fan"] + fa, quiet=True)
         return res
@@ -1989,8 +1989,13 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             self._fan_before = cur
             temps = sorted(int(t) for t, _ in cur["curve"])
             speeds = [60, 80, 100, 100, 100, 100, 100, 100][:len(temps)]
-            r = self._call_bridge(["--set-fan", 0, ",".join(f"{t}:{s}" for t, s in zip(temps, speeds))], quiet=True)
-            return "error" not in r
+            spec = ",".join(f"{t}:{s}" for t, s in zip(temps, speeds))
+            r = self._call_bridge(["--set-fan", 0, spec], quiet=True)
+            if "error" not in r:
+                self._boost_fan_args = [0, spec]
+                return True
+            return False
+        self._boost_fan_args = None
         before = getattr(self, "_fan_before", None)
         if before:
             self._call_bridge(["--set-fan", 1 if before.get("zero_rpm") else 0,
@@ -2334,6 +2339,8 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     smart_used = True
                     self.smart_used = True
                     self.clock_cap, self.cap_mhz = res.get("cap"), int(res.get("cap_mhz") or 0)
+                    if res.get("power") is not None:
+                        self.power_limit = int(res["power"])
                     self.pl_result = eng.pl_result or self.pl_result
                     self.state["ai_verified"] = bool(eng.cfg.get("ai_s"))
                     self.state["smart_engine"] = True
@@ -2751,11 +2758,12 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 if self.power_mode == "auto":
                     r = self.pl_result or {}
                     pl_line = (f"{self.power_limit:+d} % (auto, {self.goal_mode})"
-                               + (" - card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
+                               + (" - stepped down during hardening to stay below 94 °C" if r.get("thermal_stepdown") else
+                                  " - card too hot at 0 %, lower limit chosen for heat" if r.get("thermal") else
                                   (f" - {r['pwr0']} W -> {r['pwr']} W, compute {r['loss']:+.1f} %" if r.get("pwr") and r.get("pwr0") else "")))
                     # v3.5.23 (Reddit GreenManStrolling, RX 9060 XT: "122 W -> 107 W" in the result, but the final voltage was
                     # 56 mV higher than during that measurement and the same-temperature comparison showed 112 -> 111 W)
-                    if r.get("pwr") and r.get("pwr0") and "uv" in r and final_uv - int(r["uv"]) >= 10:
+                    if not r.get("thermal_stepdown") and r.get("pwr") and r.get("pwr0") and "uv" in r and final_uv - int(r["uv"]) >= 10:
                         pl_line += (f" (measured during the search at {int(r['uv'])} mV – the final voltage is "
                                     f"{final_uv - int(r['uv'])} mV higher, see Real Telemetry for the result)")
                 self.log(f"   * Power Limit    : {pl_line}")
