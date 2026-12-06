@@ -56,7 +56,7 @@ def _norm(name):
 
 
 def _windows_processes():
-    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, creationflags=CREATE_NO_WINDOW).stdout
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace", creationflags=CREATE_NO_WINDOW).stdout
     procs = []
     for line in out.splitlines():
         parts = [p.strip('"') for p in line.split('","')]
@@ -70,7 +70,7 @@ def _windows_vram_mb():
     ps = ("$c = Get-Counter '\\GPU Process Memory(*)\\Dedicated Usage' -ErrorAction SilentlyContinue; "
           "if ($c) { $c.CounterSamples | ForEach-Object { \"$($_.InstanceName)=$([int64]$_.CookedValue)\" } }")
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20,
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, errors="replace", timeout=20,
                              creationflags=CREATE_NO_WINDOW).stdout
     except Exception:
         return {}
@@ -91,7 +91,8 @@ def _linux_processes():
     for d in os.listdir("/proc"):
         if d.isdigit():
             try:
-                procs.append((int(d), open(f"/proc/{d}/comm").read().strip()))
+                with open(f"/proc/{d}/comm") as f:
+                    procs.append((int(d), f.read().strip()))
             except OSError:
                 pass
     return procs
@@ -102,9 +103,10 @@ def _linux_vram_mb(pid):
     try:
         for fd in os.listdir(f"/proc/{pid}/fdinfo"):
             try:
-                for line in open(f"/proc/{pid}/fdinfo/{fd}"):
-                    if line.startswith("drm-memory-vram:"):
-                        total += int(line.split()[1]) // 1024          # KiB -> MiB
+                with open(f"/proc/{pid}/fdinfo/{fd}") as f:
+                    for line in f:
+                        if line.startswith("drm-memory-vram:"):
+                            total += int(line.split()[1]) // 1024          # KiB -> MiB
             except (OSError, ValueError, IndexError):
                 pass
     except OSError:

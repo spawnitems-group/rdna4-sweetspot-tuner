@@ -43,12 +43,12 @@ def _select_torch_device(torch, req_pci_bus=-1, req_gpu=""):
                 bus = None
         cands.append((i, name, bus, mem))
     if req_pci_bus >= 0 and any_bus:
-        for i, name, bus, mem in cands:
+        for i, _name, bus, _mem in cands:
             if bus == req_pci_bus:
                 return i, None
         return None, f"gewählte GPU (PCI-Bus {req_pci_bus}) in PyTorch nicht sichtbar"
     best_idx, best_score, best_mem = 0, -1, -1
-    for i, name, bus, mem in cands:
+    for i, name, _bus, mem in cands:
         score = 0 if _looks_integrated_name(name) else 100
         if req_lc and req_lc in name.lower():
             score += 200
@@ -67,15 +67,17 @@ def main():
     a = ap.parse_args()
     res = {"ok": False, "reason": "", "cycles": 0, "vram_gb": 0.0, "checked_gb": 0.0, "seconds": 0.0}
 
+    t0 = time.time()
+    t_run = [None]
+
     def finish(code):
-        res["seconds"] = round(time.time() - t0, 1)
+        base_t = t_run[0] if t_run[0] is not None else t0
+        res["seconds"] = round(time.time() - base_t, 1)
         if a.out:
             with open(a.out, "w", encoding="utf-8") as f:
                 json.dump(res, f)
         print(json.dumps(res), flush=True)
         sys.exit(code)
-
-    t0 = time.time()
     try:
         import torch
         if not torch.cuda.is_available():
@@ -93,31 +95,50 @@ def main():
         finish(3)
 
     if os.environ.get("RDNA4_AI_PROBE") == "1":
-        # Gezielte Probe (v3.5.7): Diagnose 2026-11-22 auf einer RX 9070 XT – von allen PyTorch-Kernen rechnete nur die
-        # kleine FP16-Matrixmultiplikation (768x768, hipBLASLt) bei Undervolt falsch (-113 mV: 26/4889, -100 mV: 2-6/6000,
-        # -88 mV: ~1/5000), Werkseinstellung fehlerfrei. Diese Probe macht nur das, ~400-mal pro Sekunde, mit
-        # Synchronisierung und 2 ms Pause wie der Teillast-Schritt – viel empfindlicher als der volle Soak.
+        # Gezielte Probe (v3.5.7 / v3.5.29): 768x768 FP16-Matmul (hipBLASLt) + VAE-Faltung.
+        # v3.5.29: batched 8x matmul / 4x conv2d per sync + periodic 4096x4096 boost pulse so the GPU stays at high boost
+        # clocks instead of idling on Windows' 15.6 ms time.sleep(0.002) timer ticks.
         g = torch.Generator(device="cpu").manual_seed(7)
         S = torch.randn(768, 768, generator=g).to(dev, torch.float16) * 0.05
         ref = S @ S
+        B4 = torch.randn(4096, 4096, generator=g).to(dev, torch.float16) * 0.02
         # VAE-artige Faltung (Reddit: schwarze Bilder nach dem VAE-Decode in ComfyUI nur mit Undervolt)
         Fx = torch.nn.functional
         X = (torch.randn(1, 64, 128, 128, generator=g) * 0.5).to(dev, torch.float16)
         W = (torch.randn(64, 64, 3, 3, generator=g) * 0.05).to(dev, torch.float16)
         ref_c = Fx.conv2d(X, W, padding=1)
         torch.cuda.synchronize()
+        t_run[0] = time.time()
         n = 0
-        while time.time() - t0 < a.seconds:
-            conv = n % 4 == 3
-            y = Fx.conv2d(X, W, padding=1) if conv else S @ S
-            torch.cuda.synchronize()
-            n += 1
-            if not torch.equal(y, ref_c if conv else ref):
-                res["cycles"] = n
-                what = "VAE-Faltung" if conv else "768er-Matrix"
-                res["reason"] = f"Rechenfehler {what} (Probe) nach {time.time() - t0:.1f} s / {n} Läufen"
-                finish(2)
-            time.sleep(0.002)
+        next_boost = t_run[0]
+        while n == 0 or (time.time() - t_run[0] < a.seconds):
+            now = time.time()
+            if now >= next_boost:
+                _ = B4 @ B4
+                _ = B4 @ B4
+                torch.cuda.synchronize()
+                next_boost = now + 1.2
+            conv = (n // 8) % 4 == 3
+            if conv:
+                ys = [Fx.conv2d(X, W, padding=1) for _ in range(4)]
+                torch.cuda.synchronize()
+                for y in ys:
+                    n += 1
+                    if not torch.equal(y, ref_c):
+                        res["cycles"] = n
+                        res["reason"] = f"Rechenfehler VAE-Faltung (Probe) nach {time.time() - t_run[0]:.1f} s / {n} Läufen"
+                        finish(2)
+            else:
+                ys = [S @ S for _ in range(8)]
+                torch.cuda.synchronize()
+                for y in ys:
+                    n += 1
+                    if not torch.equal(y, ref):
+                        res["cycles"] = n
+                        res["reason"] = f"Rechenfehler 768er-Matrix (Probe) nach {time.time() - t_run[0]:.1f} s / {n} Läufen"
+                        finish(2)
+            if (n % 32) == 0:
+                time.sleep(0.001)
         res["ok"], res["cycles"] = True, n
         finish(0)
 
@@ -192,15 +213,24 @@ def main():
             ref_v = vfi(fa, fb)
             ref_y, ref_att = compute()
             torch.cuda.synchronize()
+            # v3.5.27: start test timer AFTER torch import, VRAM fill & reference compile so short runs (e.g. precheck)
+            # never finish with 0 cycles / 0.0 GB re-verified; always complete at least 1 full verification cycle.
+            t_run[0] = time.time()
 
-            while time.time() - t0 < a.seconds:
+            while res["cycles"] == 0 or (time.time() - t_run[0] < a.seconds):
                 c = res["cycles"]
-                # 1) Dauerlast: Rechenergebnis muss bei jedem Durchlauf bitgleich sein
-                for _ in range(10):
+                # 1) Dauerlast (v3.5.29: mindestens 1,6 s durchgehend, damit AMDs 1,0-s-SMU-Fenster echten Boost & volle
+                #    Board-Power statt ~70 W sieht; auf einer RX 9070 XT dauerten feste 10 Iterationen nur ~0,2 s)
+                t_heavy, n_h = time.time(), 0
+                while n_h < 10 or (time.time() - t_heavy < 1.6):
                     y, att = compute()
                     if not (torch.equal(y, ref_y) and torch.equal(att, ref_att)):
                         res["reason"] = f"Rechenfehler (FP16-Matrix) in Zyklus {c}"
                         finish(2)
+                    n_h += 1
+                    if (n_h % 4) == 0:
+                        torch.cuda.synchronize()
+                torch.cuda.synchronize()
                 # 2) Lastsprünge: kurze Volllast-Stöße mit Pausen (Modell laden, Token-Erzeugung, Diffusionsschritte)
                 for pause in (0.004, 0.02, 0.08, 0.25, 0.6):
                     torch.cuda.synchronize()
@@ -209,16 +239,18 @@ def main():
                     if not torch.equal(y, ref_y):
                         res["reason"] = f"Rechenfehler nach Lastsprung ({pause}s Pause) in Zyklus {c}"
                         finish(2)
-                # 2b) Teillast: kleine Aufgaben mit ~50 % Auslastung - hier boostet die GPU am höchsten,
-                #     und zu knappe Spannung fällt zuerst auf (typischer Absturzpunkt in Spielen)
-                t_part = time.time()
+                # 2b) Teillast: kleine Aufgaben mit hoher Boost-Frequenz (v3.5.29: 6x gebatcht gegen Windows-15,6-ms-Sleep-Idle)
+                t_part, pb = time.time(), 0
                 while time.time() - t_part < 1.2:
-                    s1 = torch.tanh(S @ S)
+                    ss = [torch.tanh(S @ S) for _ in range(6)]
                     torch.cuda.synchronize()
-                    if not torch.equal(s1, ref_s):
-                        res["reason"] = f"Rechenfehler unter Teillast in Zyklus {c}"
-                        finish(2)
-                    time.sleep(0.002)
+                    for s1 in ss:
+                        if not torch.equal(s1, ref_s):
+                            res["reason"] = f"Rechenfehler unter Teillast in Zyklus {c}"
+                            finish(2)
+                    pb += 1
+                    if (pb % 4) == 0:
+                        time.sleep(0.001)
                 # 2c) Video-Interpolation: Bildpaar für Bildpaar, synchronisiert, mit wechselnden kurzen Pausen
                 t_vfi, k = time.time(), 0
                 while time.time() - t_vfi < 2.5:

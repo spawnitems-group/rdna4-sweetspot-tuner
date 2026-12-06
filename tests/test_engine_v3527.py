@@ -253,6 +253,80 @@ class TestEngineV3527(unittest.TestCase):
         # Must NOT return after the first 60 (followed by spike to 72); needs 3 consecutive <= 65 samples
         self.assertEqual(seen, [60, 72, 60, 58, 57])
 
+    def test_clock_note_power_limited_ai_no_false_low_warning(self):
+        """Heavy 300+ W WMMA AI bursts are power-limited at ~2400-2700 MHz and must not trigger low-boost warning."""
+        logs = []
+        t = autotuner.RDNA4AutoTuner(log_callback=logs.append)
+        t._max_gfx_seen = 3319
+        # Power-limited at 2500 MHz / 315 W -> NOT low!
+        txt_hi = t._clock_note([2400, 2500, 2550], [305, 315, 310], label="AI pack")
+        self.assertNotIn("(low)", txt_hi)
+        self.assertFalse(any("did not boost" in m for m in logs))
+        # Genuinely idling at 1600 MHz / 55 W -> DOES warn!
+        txt_lo = t._clock_note([1500, 1600, 1620], [50, 55, 52], label="AI pack")
+        self.assertIn("(low)", txt_lo)
+        self.assertTrue(any("did not boost" in m for m in logs))
+
+    def test_smart_engine_short_no_trailing_colon_on_empty_note(self):
+        with tempfile.TemporaryDirectory() as td:
+            e = smart_engine.SmartEngine(_MockPlatform(), td, "balanced")
+            self.assertEqual(e.short({"verdict": "aborted"}), "aborted")
+            self.assertEqual(e.short({"verdict": "crash", "note": "driver reset"}), "crash: driver reset")
+
+    def test_abort_during_ai_precheck_stops_before_step_1(self):
+        """v3.5.29: user clicking Stop during AI pre-check must abort cleanly without entering Step 1/4 or Preheat."""
+        with tempfile.TemporaryDirectory() as td:
+            p = _MockPlatform()
+
+            def aborting_ai(_s):
+                p.stop_event.set()
+                return ("aborted", "Aborted by user")
+
+            p.smart_ai_soak = aborting_ai
+            e = smart_engine.SmartEngine(p, td, "balanced")
+            e.tool = "fake_tool"
+            e.run = lambda test, secs, *a, **kw: {"verdict": "pass", "gemm": "ok", "rt": "ok", "mat": "wmma", "gfx": "ok"}
+            res = e.search()
+            self.assertIsNone(res)
+            self.assertEqual(e.result.get("reason"), "stopped")
+            self.assertFalse(any("Step 1/4" in m for m in p.logs))
+            self.assertFalse(any("no hotspot sensor" in m for m in p.logs))
+            self.assertFalse(any("Optional AI soak not used (aborted" in m for m in p.logs))
+
+    def test_selfcheck_gemmsmall_disables_gemm_instead_of_factory_unstable(self):
+        """v3.5.29: gemmsmall-only failure at factory must disable --no-gemm and retry instead of aborting FACTORY UNSTABLE."""
+        with tempfile.TemporaryDirectory() as td:
+            p = _MockPlatform()
+            e = smart_engine.SmartEngine(p, td, "balanced")
+            e.cfg["ai_s"] = 0
+            e.tool = "fake_tool"
+            calls = []
+
+            def fake_run(test, secs, *a, **kw):
+                calls.append((test, list(e.mat_args)))
+                if test == "gemm":
+                    return {"verdict": "pass", "gemm": "ok"}
+                if "--no-gemm" not in e.mat_args:
+                    return {"verdict": "fail", "errors": 3, "parts": {"gemmsmall": 3}, "mat": "wmma", "gfx": "ok"}
+                return {"verdict": "pass", "rt": "ok", "mat": "wmma", "gfx": "ok"}
+
+            e.run = fake_run
+            self.assertTrue(e.selfcheck())
+            self.assertIn("--no-gemm", e.mat_args)
+
+    def test_clock_note_filters_startup_idle_and_scales_power_for_9060xt(self):
+        """v3.5.29: startup idle readings (<45 W) must not drag p90 down, and 160 W RX 9060 XT uses relative power floor."""
+        logs = []
+        t = autotuner.RDNA4AutoTuner(log_callback=logs.append)
+        t._max_gfx_seen = 3200
+        t.state["baseline_power_w"] = 160
+        # 5 startup idle readings + 5 active readings at 150 W / 2600 MHz
+        clks = [400, 420, 450, 500, 520, 2500, 2550, 2580, 2600, 2620]
+        pws = [20, 22, 25, 28, 30, 145, 150, 152, 155, 148]
+        txt = t._clock_note(clks, pws, label="AI pack")
+        self.assertNotIn("(low)", txt)
+        self.assertFalse(any("did not boost" in m for m in logs))
+
 
 if __name__ == "__main__":
     unittest.main()

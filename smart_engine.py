@@ -121,7 +121,7 @@ def manual_vram_test(work_dir, minutes, log, reset_since=None, stop=None, fill=8
             log("Stopped."); break
         try:
             cmd = [tool, "--test", "vram", "--seconds", "60", "--fill", str(fill), "--quiet"] + [str(a) for a in (extra_args or [])]
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=200,
+            p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=200,
                                creationflags=0x08000000 if os.name == "nt" else 0)
             d = json.loads((p.stdout.strip().splitlines() or ["{}"])[-1])
         except Exception as e:
@@ -383,7 +383,7 @@ class SmartEngine:
         t0 = time.time()
         tele = {"pwr": [], "clk": [], "hot": 0.0, "hots": []}
         try:
-            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, creationflags=flags)
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", creationflags=flags)
         except Exception as e:
             return {"verdict": "unusable", "note": f"cannot start rdna4_stress: {e}"}
         out = {"text": ""}
@@ -393,33 +393,57 @@ class SmartEngine:
         hot_hits = 0
         hard_hits = 0
         limit = seconds + 90
-        while proc.poll() is None:
-            if self.stopped():
-                proc.kill()
-                return {"verdict": "aborted"}
-            if time.time() - t0 > limit:
-                proc.kill()
-                break
-            s = self.p.smart_status() or {}
-            if s.get("power_w"):
-                tele["pwr"].append(float(s["power_w"]))
-            if s.get("gpu_mhz"):
-                tele["clk"].append(int(s["gpu_mhz"]))
-            hot = float(s.get("hotspot_c") or 0)
-            tele["hot"] = max(tele["hot"], hot)
-            if hot:
-                tele["hots"].append(hot)
-            self.report()
-            # v3.5.27: hard immediate cutoff at >= 100 °C (2 hits ~1.4 s); at 94-99 °C allow a 6 s fan ramp-up
-            # grace window (5 hits ~3.5 s) so Zero-RPM / FanControl curves can spin up, then 3 hits (~2.0 s) steady-state.
-            hard_hits = hard_hits + 1 if hot >= HARD_HOTSPOT_C else 0
-            hot_hits = hot_hits + 1 if hot >= MAX_HOTSPOT_C else 0
-            need_hits = 5 if (time.time() - t0) < FAN_RAMP_GRACE_S else 3
-            if hard_hits >= 2 or hot_hits >= need_hits:
-                thermal = True
-                proc.kill()
-                break
-            time.sleep(0.6)
+        stream_fn = getattr(self.p, "smart_telemetry_stream", None)
+        stream = None
+        if stream_fn:
+            try:
+                stream = stream_fn(limit, 150)
+            except Exception:
+                stream = None
+        poll_sleep = 0.25 if stream is not None else 0.6
+        # Scale hit thresholds to polling cadence so wall-clock grace (3.5 s in first 6 s, 1.8 s steady, 0.5-1.2 s hard) matches
+        hard_need = 3 if stream is not None else 2
+        grace_need = 14 if stream is not None else 5
+        steady_need = 7 if stream is not None else 3
+        try:
+            while proc.poll() is None:
+                if self.stopped():
+                    proc.kill()
+                    return {"verdict": "aborted"}
+                if time.time() - t0 > limit:
+                    proc.kill()
+                    break
+                samples = stream.drain() if stream is not None else []
+                if not samples:
+                    if stream is not None:
+                        cur = stream.latest()
+                        samples = [cur] if cur else []
+                    else:
+                        s0 = self.p.smart_status() or {}
+                        samples = [s0] if s0 else []
+                for s in samples:
+                    if s.get("power_w"):
+                        tele["pwr"].append(float(s["power_w"]))
+                    if s.get("gpu_mhz"):
+                        tele["clk"].append(int(s["gpu_mhz"]))
+                    hot = float(s.get("hotspot_c") or 0)
+                    tele["hot"] = max(tele["hot"], hot)
+                    if hot:
+                        tele["hots"].append(hot)
+                    hard_hits = hard_hits + 1 if hot >= HARD_HOTSPOT_C else 0
+                    hot_hits = hot_hits + 1 if hot >= MAX_HOTSPOT_C else 0
+                    need_hits = grace_need if (time.time() - t0) < FAN_RAMP_GRACE_S else steady_need
+                    if hard_hits >= hard_need or hot_hits >= need_hits:
+                        thermal = True
+                        proc.kill()
+                        break
+                if thermal:
+                    break
+                self.report()
+                time.sleep(poll_sleep)
+        finally:
+            if stream is not None:
+                stream.close()
         reader.join(timeout=5)
         res = {}
         for line in (out["text"] or "").splitlines():
@@ -431,7 +455,10 @@ class SmartEngine:
                     pass
         rc = proc.returncode
         res["rc"] = rc
-        res["pwr_avg"] = round(sum(tele["pwr"]) / len(tele["pwr"]), 1) if tele["pwr"] else 0
+        # v3.5.29: exclude idle startup readings (< 45 W during shader/BLAS init) from pwr_avg when active load samples exist
+        active_pwr = [w for w in tele["pwr"] if w >= 45.0]
+        pwr_use = active_pwr if active_pwr else tele["pwr"]
+        res["pwr_avg"] = round(sum(pwr_use) / len(pwr_use), 1) if pwr_use else 0
         res["clk_max"] = max(tele["clk"]) if tele["clk"] else 0
         res["hot_max"] = tele["hot"]
         res["hot_avg"] = round(sum(tele["hots"]) / len(tele["hots"])) if tele["hots"] else 0
@@ -480,7 +507,8 @@ class SmartEngine:
             bad = ", ".join(f"{k} {n}" for k, n in (r.get("parts") or {}).items() if n)
             return (f"{r.get('errors', '?')} wrong results ({bad or r.get('first_error', '')})"
                     + (f" – {r['note']}" if r.get("collapse") else ""))
-        return f"{v}: {r.get('note', '')}"
+        note = r.get("note", "")
+        return f"{v}: {note}" if note else str(v)
 
     # ------------------------------------------------------------------------------------------ card profile
     def load_profile(self):
@@ -528,6 +556,8 @@ class SmartEngine:
             # the GEMM-from-VRAM path runs alone first: a driver that cannot run it must never cost the whole self-check
             self._gemm_checked = True
             g = self.run("gemm", 6)
+            if g.get("verdict") == "aborted" or self.stopped():
+                return "aborted"
             if g.get("gemm") != "ok" or g["verdict"] != "pass":
                 self.mat_args.append("--no-gemm")
                 why = "not supported" if g.get("gemm") in ("unsupported", None) or g["verdict"] == "unusable" else self.short(g)
@@ -535,6 +565,8 @@ class SmartEngine:
             else:
                 self.log(f"    -> FP16 GEMM test (matrix multiply from VRAM, like PyTorch): ok ({self.short(g)})")
         r = self.run("selfcheck", 20)
+        if r.get("verdict") == "aborted" or self.stopped():
+            return "aborted"
         info = r.get("info") or {}
         if info:
             self.log(f"    -> {info.get('gpu')} | {info.get('cus')} CUs | VRAM {info.get('vram_total_gb')} GB "
@@ -549,7 +581,7 @@ class SmartEngine:
             self.mat_mode = r.get("mat", "?")
             self.log(f"[OK] Self-check clean ({self.short(r)}).")
             self.ai_precheck()
-            return True
+            return "aborted" if self.stopped() else True
         if r["verdict"] == "fail":
             parts = r.get("parts") or {}
             gfxbad = (parts.get("gfx") or 0) + (parts.get("gfxburst") or 0)
@@ -559,7 +591,7 @@ class SmartEngine:
                 self.log("[!] Graphics test not reproducible on this driver at factory settings -> graphics test off, self-check repeated.")
                 return self.selfcheck()
             gemmbad = (parts.get("gemm") or 0) + (parts.get("gemmfull") or 0) + (parts.get("gemmsmall") or 0)
-            if gemmbad and sum(v for k, v in parts.items() if k not in ("gemm", "gemmfull")) == 0 and "--no-gemm" not in self.mat_args:
+            if gemmbad and sum(v for k, v in parts.items() if k not in ("gemm", "gemmfull", "gemmsmall")) == 0 and "--no-gemm" not in self.mat_args:
                 self.mat_args.append("--no-gemm")
                 self.log("[!] FP16 GEMM results not reproducible at factory settings -> GEMM test off, self-check repeated.")
                 return self.selfcheck()
@@ -575,7 +607,7 @@ class SmartEngine:
                 self.log("[!] Ray tracing results are not reproducible on this driver even at factory settings -> "
                          "RT test disabled, all other tests stay active.")
                 self.ai_precheck()
-                return True
+                return "aborted" if self.stopped() else True
             self.log(f"[ERROR] Wrong results already at FACTORY settings ({self.short(r)}). Something else is unstable "
                      "(other overclock tool, faulty card, driver). Tuning stopped – nothing was changed.")
             return False
@@ -611,9 +643,11 @@ class SmartEngine:
 
     def ai_precheck(self):
         """Optional AI soak (ROCm/PyTorch): only used if it is clean at factory settings."""
-        if not self.cfg["ai_s"]:
+        if not self.cfg["ai_s"] or self.stopped():
             return
         v, text = self.p.smart_ai_soak(25)
+        if v == "aborted" or self.stopped():
+            return
         if v == "pass":
             self.log(f"[OK] Optional AI soak available and clean at factory settings ({text}) – used as an extra judge.")
         else:
@@ -771,6 +805,8 @@ class SmartEngine:
             if self.stopped() or good >= 0:
                 break
             hit = self.matrix_pack(good)
+            if self.stopped():
+                break
             if not hit:
                 self.log(f"[OK] {good} mV clean in the focused FP16 matrix tests (AI cycles, matrix cores, GEMM).")
                 break
@@ -800,6 +836,8 @@ class SmartEngine:
         self.stage, self.stage_t0 = None, time.time()
         self.enter("selfcheck")
         ok = self.selfcheck()
+        if ok == "aborted" or self.stopped():
+            return {"ok": None, "why": "stopped", "rounds": 0}
         if ok == "too_hot":
             return {"ok": None, "why": f"the hotspot reached {MAX_HOTSPOT_C:.0f} °C already at factory settings – improve cooling", "rounds": 0}
         if ok is None:
@@ -1089,6 +1127,8 @@ class SmartEngine:
             if gfx_only:
                 r, core = self.gfx_core_retry(r, core, f, VRAM_STEP_S, 50)
                 bw = r.get("vram_gbps", 0)
+            if r["verdict"] == "aborted" or self.stopped():
+                return good
             if self.vram_hard_edge(f, r, good):
                 self.apply(core, good)
                 bad = None                       # no bisection next to a collapse – the last clean step is the edge
@@ -1158,8 +1198,12 @@ class SmartEngine:
         # confirm at near-full VRAM
         confirmed = False
         for _ in range(4):
+            if self.stopped():
+                return self.base_vram
             self.apply(core, final)
             r = self.run("vram", 20, ["--fill", self.cfg["vram_fill"]])
+            if r["verdict"] == "aborted" or self.stopped():
+                return final
             if self.gfx_only(r):
                 r, core = self.gfx_core_retry(r, core, final, 20, self.cfg["vram_fill"])
             if r["verdict"] == "pass":
@@ -1205,6 +1249,8 @@ class SmartEngine:
             bws, why, collapsed = [], "", False
             for k in range(n + 1 if n == 1 else n):     # at least 2 blocks so a drop is measurable
                 r = self.run("vram", 60, ["--fill", self.cfg["vram_fill"]])
+                if r["verdict"] == "aborted" or self.stopped():
+                    return vram
                 bw = float(r.get("vram_gbps") or 0)
                 self.log(f"    -> minute {k + 1}: {self.short(r)}")
                 if r["verdict"] == "thermal":
@@ -1326,13 +1372,19 @@ class SmartEngine:
         Hot silicon needs more voltage and hot GDDR6 fails first – a value found cold is not stable in a long game.
         Returns the last run result (a wrong result while preheating is a real failure of the current values)."""
         limit = float(self.cfg.get("preheat_s", 90))
+        if self.stopped():
+            return {"verdict": "aborted"}
         t0, last, r, temps = time.time(), None, {"verdict": "pass"}, []
         while not self.stopped() and time.time() - t0 < limit:
             heater = "alu" if ("--no-gfx" in self.mat_args or getattr(self, "_no_gfx_heat", False)) else "gfx"
             r = self.run(heater, 10)
+            if r["verdict"] == "aborted" or self.stopped():
+                return {"verdict": "aborted"}
             if r["verdict"] == "unusable" and heater == "gfx":   # no graphics queue/pipeline -> full ALU load instead
                 self._no_gfx_heat = True
                 r = self.run("alu", 10)
+                if r["verdict"] == "aborted" or self.stopped():
+                    return {"verdict": "aborted"}
             hot = float(r.get("hot_max") or 0)
             if r["verdict"] != "pass":
                 self.log(f"Preheat ({label}): {self.short(r)}")
@@ -1345,6 +1397,8 @@ class SmartEngine:
             if hot >= PREHEAT_HOT_C or (last is not None and hot - last < PREHEAT_PLATEAU_C):
                 break
             last = hot
+        if self.stopped():
+            return {"verdict": "aborted"}
         if temps and temps[-1]:
             self.log(f"Preheat ({label}): hotspot {temps[0]:.0f} -> {temps[-1]:.0f} °C in {time.time() - t0:.0f} s – card at its "
                      f"thermal plateau, the test starts hot.")
@@ -1390,7 +1444,13 @@ class SmartEngine:
                 if v in ("fail", "thermal"):
                     verdict, why = v, text
             if cfg["ai_s"] and verdict == "pass":
-                v, text = self.p.smart_ai_soak(cfg["ai_s"])
+                # v3.5.29: ai_probe() just verified rdna4_aiprobe (FP16/FP8/INT8); when both PyTorch and ai_pack exist,
+                # skip repeating rdna4_aiprobe inside smart_ai_soak() so the full soak time goes to PyTorch VRAM/VFI/FP16.
+                os.environ["RDNA4_AI_SKIP_NATIVE"] = "1"
+                try:
+                    v, text = self.p.smart_ai_soak(cfg["ai_s"])
+                finally:
+                    os.environ.pop("RDNA4_AI_SKIP_NATIVE", None)
                 if v == "skip":
                     self.log("    -> AI soak: not available (optional ROCm/PyTorch) – skipped.")
                 else:
@@ -1636,7 +1696,11 @@ class SmartEngine:
         def measure(_again=True):
             ms = []
             for _ in range(2):           # v3.5.11: the 6 s cross-load reading scatters by about ±15 W -> average two
+                if self.stopped():
+                    return False
                 m = self.p.smart_measure(6)
+                if self.stopped():
+                    return False
                 if m.get("thermal") and _again and cool_for_retry():
                     return measure(False)
                 if m.get("thermal") and not m.get("hung"):
@@ -1712,10 +1776,14 @@ class SmartEngine:
                     max(m["gflops"] for k, m in pts.items() if k[1] != off) >= best_here["gflops"] * 0.999:
                 break                                             # a higher clock gave nothing – do not go further up
 
+        if self.stopped():
+            return
         # Pareto filter + goal metric + noise-aware tie-break
         feas = {k: m for k, m in pts.items() if obj == "perf" or 1 - m["gflops"] / ref["gflops"] <= max_loss + 0.003}
         front = {k: m for k, m in feas.items() if not any(o is not m and o["gflops"] >= m["gflops"] * 1.002
                                                          and o["power_w"] <= m["power_w"] - 3 for o in feas.values())}
+        if not front:
+            front = pts
         top = max(score(m) for m in front.values())
         tol = 0.004 if obj == "perf" else 0.01
         near = [k for k, m in front.items() if score(m) >= top * (1 - tol)]
@@ -1848,6 +1916,9 @@ class SmartEngine:
         self.plan()
         self.enter("selfcheck")
         ok = self.selfcheck()
+        if ok == "aborted" or self.stopped():
+            self.result = {"reason": "stopped"}
+            return None
         if ok == "too_hot":
             self.result = {"reason": "too_hot"}
             return None
@@ -1873,7 +1944,10 @@ class SmartEngine:
         self.enter("voltage")
         self.log("Step 1/4: core voltage – staircase until the first wrong result, then bisection...")
         self.apply(0, self.base_vram)
-        self.preheat("voltage search")
+        pr_uv = self.preheat("voltage search")
+        if pr_uv.get("verdict") == "aborted" or self.stopped():
+            self.result = {"reason": "stopped"}
+            return None
         b = self.search_uv(0)
         if b is None or self.stopped():
             self.result = {"reason": "stopped" if self.stopped() else "unusable"}
@@ -1909,6 +1983,9 @@ class SmartEngine:
         self.log("Step 4/4: re-checking the voltage edge at the final VRAM clock, power limit and max clock (2 mV steps)...")
         start = min(0, b + 8)
         b2 = self.search_uv(start, refine=True)
+        if self.stopped():
+            self.result = {"reason": "stopped"}
+            return None
         if b2 is None:
             b2 = b
         if b2 < b:
@@ -1958,6 +2035,9 @@ class SmartEngine:
             self.log(f"Combined memory + graphics load needed at least {floor_core} mV -> final voltage {final_uv} -> {floor_core} mV.")
             final_uv = floor_core
         final_uv = self.ai_edge_probe(final_uv)
+        if self.stopped():
+            self.result = {"reason": "stopped"}
+            return None
         game_add = game_reserve_mv(self.mode, self.gpu_name) if final_uv < 0 else 0
         if game_add:
             before = final_uv

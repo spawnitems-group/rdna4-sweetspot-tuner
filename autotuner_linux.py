@@ -228,21 +228,30 @@ class RDNA4LinuxAutoTuner:
         self.state["history"].append(line)
         self.save_state()
 
-    def _clock_note(self, clks, pws):
-        """v3.5.17: how hard did the AI test drive the GPU? Undervolt errors need high clocks - on the owner's card the
-        AI test ran at ~2.2 GHz one evening and passed even at -163 mV. Logs the reached clock/power and warns when the
-        test peaked far below the highest clock this run has seen under the tuner's own load."""
-        clks = sorted(c for c in clks if c > 300)
+    def _clock_note(self, clks, pws, label="AI test"):
+        """v3.5.17 / v3.5.29: how hard did the AI test drive the GPU? Filters out startup idle samples (< 45 W)
+        when active load samples exist and scales the power floor relative to baseline_power_w."""
+        if clks and pws and len(clks) == len(pws):
+            pairs = [(c, p) for c, p in zip(clks, pws, strict=False) if c > 300]
+            active = [(c, p) for c, p in pairs if p >= 45.0]
+            use = active if active else pairs
+            clks = sorted(c for c, _ in use)
+            pws_use = [p for _, p in use]
+        else:
+            clks = sorted(c for c in clks if c > 300)
+            pws_use = list(pws or [])
         if not clks:
             return ""
         top = clks[-1]
         p90 = clks[int(0.9 * (len(clks) - 1))]
-        pmax = max(pws) if pws else 0
+        pmax = max(pws_use) if pws_use else (max(pws) if pws else 0)
         ref = getattr(self, "_max_gfx_seen", 0)
-        self.log(f"    AI test load: GPU clock up to {top} MHz (90 % of readings <= {p90} MHz), power up to {int(pmax)} W"
+        base_pwr = float((getattr(self, "state", None) or {}).get("baseline_power_w") or 0)
+        pwr_floor = max(120.0, base_pwr * 0.72) if base_pwr > 80 else 175.0
+        self.log(f"    {label} load: GPU clock up to {top} MHz (90 % of readings <= {p90} MHz), power up to {int(pmax)} W"
                  + (f" - highest clock in this run so far: {ref} MHz" if ref else ""))
-        if ref and top < 0.85 * ref:
-            self.log(f"    [!] The GPU did not boost during the AI test ({top} MHz vs {ref} MHz under the tuner's own load). "
+        if ref and top < 0.85 * ref and pmax < pwr_floor:
+            self.log(f"    [!] The GPU did not boost during the {label} ({top} MHz, {int(pmax)} W vs {ref} MHz under the tuner's own load). "
                      "Its result is less meaningful - the tuner's own tests and the reserve still apply. "
                      "Close other GPU apps and check the power profile (power-profile-daemon / amdgpu power_dpm_force_performance_level) if this repeats.")
             return f" | GPU only up to {top} MHz (low)"
@@ -303,6 +312,7 @@ class RDNA4LinuxAutoTuner:
             return "skip", f"could not start: {e}"
         t0 = last_note = time.time()
         hot_hits = 0
+        hard_hits = 0
         clks, pws = [], []
         self._in_ai_test = True
         while proc.poll() is None:
@@ -310,14 +320,16 @@ class RDNA4LinuxAutoTuner:
                 proc.kill()
                 self._in_ai_test = False
                 return "aborted", "Aborted by user"
-            time.sleep(1.5)
+            time.sleep(0.5)
             tele = self.bridge.get_telemetry()
             if "error" not in tele:
                 self.note_telemetry(tele)
                 clks.append(int(tele.get("gfx_mhz", 0) or 0)); pws.append(float(tele.get("power_w", 0) or 0))
                 hs = tele.get("hotspot_c", 0)
+                hard_hits = hard_hits + 1 if (smart_engine.HARD_HOTSPOT_C <= hs < 130) else 0
                 hot_hits = hot_hits + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
-                if hot_hits >= THERMAL_CONFIRM_SAMPLES:
+                need_hits = 10 if (time.time() - t0) < smart_engine.FAN_RAMP_GRACE_S else 6
+                if hard_hits >= 2 or hot_hits >= need_hits:
                     proc.kill()
                     self._in_ai_test = False
                     return "thermal", f"hotspot limit {MAX_HOTSPOT_TEMP_C} C reached"
@@ -329,7 +341,7 @@ class RDNA4LinuxAutoTuner:
                 self._in_ai_test = False
                 return "fail", "AI stress test hung (timeout)"
         self._in_ai_test = False
-        clock_txt = self._clock_note(clks, pws)
+        clock_txt = self._clock_note(clks, pws, label="AI pack" if native else "PyTorch AI")
         info = {}
         try:
             with open(AI_STRESS_RESULT, "r", encoding="utf-8") as f:
@@ -529,10 +541,22 @@ class RDNA4LinuxAutoTuner:
 
     def smart_ai_soak(self, seconds):
         py = self.ai_python() if os.path.exists(AI_STRESS_SCRIPT) else None
+        import ai_pack
+        pack_ok = ai_pack.ready(WORK_DIR, self.state.get("gpu_name"))
+        if py and pack_ok:
+            if os.environ.get("RDNA4_AI_PROBE") == "1":
+                return self.run_ai_stress(None, seconds, native=ai_pack.probe_exe(WORK_DIR))
+            if os.environ.get("RDNA4_AI_SKIP_NATIVE") == "1":
+                return self.run_ai_stress(py, seconds)
+            n = min(15, max(10, int(seconds) // 2)) if int(seconds) <= 30 else max(20, int(seconds) // 3)
+            v1, d1 = self.run_ai_stress(None, n, native=ai_pack.probe_exe(WORK_DIR))
+            if v1 not in ("pass", "skip"):
+                return v1, d1
+            v2, d2 = self.run_ai_stress(py, max(12, int(seconds) - n))
+            return v2, (f"{d2} + {d1}" if v2 == "pass" and v1 == "pass" else d2)
         if py:
             return self.run_ai_stress(py, seconds)
-        import ai_pack
-        if ai_pack.ready(WORK_DIR, self.state.get("gpu_name")):          # v3.5.15: native AI test pack (experimental on Linux)
+        if pack_ok:          # v3.5.15: native AI test pack (experimental on Linux)
             return self.run_ai_stress(None, seconds, native=ai_pack.probe_exe(WORK_DIR))
         return ("skip", "no ROCm PyTorch and no AI test pack (./autotuner_linux.py --ai-pack-install)")
 
@@ -543,11 +567,14 @@ class RDNA4LinuxAutoTuner:
 
     def smart_cooldown(self, target_c, max_wait_s):
         """Wait until hotspot settles below target_c (requiring consecutive cool samples so a brief post-load dip
-        on a heat-soaked cooler does not immediately trigger another thermal cutoff)."""
+        on a heat-soaked cooler does not immediately trigger another thermal cutoff; exits immediately on stop)."""
         t0 = time.time()
         need_cool = 3 if max_wait_s >= 25 else 2
         cool_hits = 0
+        stop_ev = getattr(self, "stop_event", None)
         while time.time() - t0 < max_wait_s:
+            if stop_ev is not None and stop_ev.is_set():
+                return
             hs = (self.bridge.get_telemetry() or {}).get("hotspot_c") or 0
             if 0 < hs <= target_c:
                 cool_hits += 1
@@ -555,7 +582,10 @@ class RDNA4LinuxAutoTuner:
                     return
             else:
                 cool_hits = 0
-            time.sleep(1.5)
+            for _ in range(3):
+                if stop_ev is not None and stop_ev.is_set():
+                    return
+                time.sleep(0.5)
 
     def smart_progress(self, remaining_s, stage):
         now = time.time()
@@ -582,10 +612,10 @@ class RDNA4LinuxAutoTuner:
             since = (time.time() - 20) if since_epoch is None else float(since_epoch)
             keywords = ["gpu reset", "job timed out", "ring gfx", "page fault", "hardware error"]
             for line in res.stdout.splitlines():
-                l = line.lower()
+                ln = line.lower()
                 # v3.5.9: corrected machine-check / PCIe AER messages ("[Hardware Error]: Corrected error ...") are harmless
                 # and must not fail a test (same fix as the Windows WHEA filter).
-                if not any(k in l for k in keywords) or "corrected" in l:
+                if not any(k in ln for k in keywords) or "corrected" in ln:
                     continue
                 m = re.match(r"\s*\[\s*(\d+(?:\.\d+)?)\]", line)
                 if not m or boot + float(m.group(1)) < since - 1.0:
@@ -992,8 +1022,12 @@ from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
 D = {WORK_DIR!r}
 vals_path, canary, log = os.path.join(D, "sweetspot_values_linux.json"), os.path.join(D, "boot_canary_linux.lock"), os.path.join(D, "watchdog_linux.log")
 def note(m):
-    open(log, "a").write(time.strftime("[%Y-%m-%dT%H:%M:%S] ") + m + "\\n")
-v = json.load(open(vals_path)) if os.path.exists(vals_path) else {{}}
+    with open(log, "a", encoding="utf-8") as lf:
+        lf.write(time.strftime("[%Y-%m-%dT%H:%M:%S] ") + m + "\\n")
+v = {{}}
+if os.path.exists(vals_path):
+    with open(vals_path, encoding="utf-8") as vf:
+        v = json.load(vf)
 b = RDNA4LinuxSysfsBridge(gpu=v.get("gpu"))
 if os.path.exists(canary):
     b.reset(); os.remove(canary); note("Previous boot crashed right after applying -> factory values this time."); sys.exit(1)
@@ -1003,10 +1037,14 @@ try:
         old = f"{{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz"
         v["uv_mv"] = min(0, v["uv_mv"] + v["heal_mv"]); v["vram_mhz"] = max(v["base_vram_mhz"], v["vram_mhz"] - v["heal_vram_mhz"]); v["heals"] += 1
         note(f"amdgpu reset in the last boot -> safer values: {{old}} -> {{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz")
-        json.dump(v, open(vals_path, "w"), indent=2)
+        with open(vals_path, "w", encoding="utf-8") as vf:
+            json.dump(v, vf, indent=2)
 except Exception as e:
     note(f"kernel log check failed: {{e}}")
-open(canary, "w").write("1")
+with open(canary, "w", encoding="utf-8") as cf:
+    cf.write("1")
+    cf.flush()
+    os.fsync(cf.fileno())
 b.reset()
 if v["power_pct"]:
     b.set_power_limit(v["power_pct"])
@@ -1054,12 +1092,6 @@ WantedBy=multi-user.target
                 f"Persistence   : systemd service 'rdna4-sweetspot.service' enabled\n"
                 f"====================================================================\n"
             )
-
-    def _check_stop(self):
-        if self.stop_event.is_set():
-            self.log("[STOP] Tuning aborted by user - resetting GPU to factory defaults...")
-            self.bridge.reset()
-            raise KeyboardInterrupt("Aborted by user")
 
     def run_check(self, mode="stock", uv=0, vram=None, power=0, minutes=10):
         """Stability check without tuning (v3.5.8, Kad-ffs' stock/manual validation): 'stock' factory values or 'custom'
@@ -1536,12 +1568,19 @@ if __name__ == "__main__":
     try:
         t.run()
     except KeyboardInterrupt:
-        raise
+        t.log("[STOP] Interrupted by user – restoring fan control and resetting GPU to factory defaults...")
+        try:
+            t.bridge.set_fan_boost(False)
+            t.bridge.reset()
+        except Exception:
+            pass
+        sys.exit(130)
     except Exception:
         # v3.5.11 (Reddit, tsoltan): never leave the last TEST value applied after a crash
         import traceback
         t.log(f"[FATAL CRASH]\n{traceback.format_exc()}")
         try:
+            t.bridge.set_fan_boost(False)
             res = t.bridge.reset()
             t.log("[!] Could not reset the card – reset it manually." if isinstance(res, dict) and "error" in res
                   else "Card reset to factory values after the crash – nothing from this run is applied.")

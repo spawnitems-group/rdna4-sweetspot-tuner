@@ -170,8 +170,8 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
         if progress:
             progress(max(0.0, min(1.0, frac)), text)
 
+    plan = []
     try:
-        plan = []
         for i, (pkg, pick) in enumerate(_selection(arch, windows)):
             if stop and stop():
                 return False, "cancelled"
@@ -214,6 +214,11 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
     except Exception as e:
         return False, f"download failed: {e}"
     finally:
+        for _pkg, _url, z, _ms in plan:
+            try:
+                z.close()
+            except Exception:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 

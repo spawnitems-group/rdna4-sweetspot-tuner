@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 # Simulated rdna4_stress for engine tests: errors depend on the simulated voltage / VRAM clock written by run_sim.py.
-import json, os, sys, random, time, tempfile
-st = json.load(open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json")))
+import json
+import os
+import random
+import sys
+import tempfile
+import time
+with open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json"), encoding="utf-8") as _f:
+    st = json.load(_f)
 a = sys.argv; t = a[a.index("--test")+1]; sec = float(a[a.index("--seconds")+1])
 uv, vram, pl = st["uv"], st["vram"], st["pl"]
 edge = -78 + (4 if pl < 0 else 0) + (st["cap"] or 0) * -0.08   # cap -100 -> edge 8 mV shallower (-70 mV)

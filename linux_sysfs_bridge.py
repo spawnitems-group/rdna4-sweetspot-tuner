@@ -39,7 +39,8 @@ def _gpu_name_for_device(device_path, pci_slot=""):
         try:
             pn = os.path.join(device_path, "product_name")
             if os.path.exists(pn):
-                txt = open(pn, "r", encoding="utf-8", errors="ignore").read().strip()
+                with open(pn, "r", encoding="utf-8", errors="ignore") as f:
+                    txt = f.read().strip()
                 if txt:
                     return txt
         except Exception:
@@ -66,8 +67,9 @@ def list_amd_gpus():
         if not os.path.exists(vendor_path):
             continue
         try:
-            if "0x1002" not in open(vendor_path, "r").read().strip().lower():
-                continue
+            with open(vendor_path, "r") as f:
+                if "0x1002" not in f.read().strip().lower():
+                    continue
         except Exception:
             continue
         card_name = os.path.basename(os.path.dirname(card))
@@ -284,7 +286,8 @@ class RDNA4LinuxSysfsBridge:
         if err:
             return {"supported": False, **err}
         try:
-            content = open(os.path.join(self.device, "pp_od_clk_voltage")).read()
+            with open(os.path.join(self.device, "pp_od_clk_voltage"), "r") as f:
+                content = f.read()
         except Exception as e:
             return {"supported": False, "error": str(e)}
         m = re.search(r"OD_SCLK_OFFSET:\s*\n?\s*(-?\d+)\s*Mhz", content, re.I)

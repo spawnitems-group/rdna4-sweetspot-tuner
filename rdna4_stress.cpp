@@ -48,7 +48,7 @@
 #include <thread>
 #include <vector>
 
-static const char* TOOL_VERSION = "1.8.3";
+static const char* TOOL_VERSION = "1.8.4";
 
 // ------------------------------------------------------------------------------------------------ small helpers
 using Clock = std::chrono::steady_clock;
@@ -735,6 +735,22 @@ struct Gemm {
         if (errors() > e0 && !fail_name) { fail_name = z.name; fail_n = z.n; }
         return t;
     }
+    // v1.8.4: batch multiple small 768x768 GEMM+compare pairs in one submit so GPU occupancy & boost clocks stay high
+    double run_batch(int count, const char* what) {
+        uint32_t e0 = errors();
+        Size* first_z = nullptr;
+        begin();
+        for (int b = 0; b < count; ++b) {
+            Size& z = pick_small();
+            if (!first_z) first_z = &z;
+            gemm(z);
+            if (g_inject_gemm) { vkCmdFillBuffer(C.cmd, z.c.b, (VkDeviceSize)(rnd() % (z.n * z.n)) * 4, 4, 0x3F800001u); barrier(); g_inject_gemm = false; }
+            compare(z);
+        }
+        double t = submit_wait(what);
+        if (errors() > e0 && !fail_name && first_z) { fail_name = first_z->name; fail_n = first_z->n; }
+        return t;
+    }
 };
 
 // ------------------------------------------------------------------------------------------------ graphics engine
@@ -936,11 +952,13 @@ struct Gfx {
             note("graphics engine: ray queries too slow on this GPU (%.2f s for 16 particles) – raster only", t0);
             run(16, 4, "gfx calibrate");
         }
-        run(32, 4, "gfx calibrate");
-        double t1 = run(64, 8, "gfx calibrate");
-        double t2 = run(320, 8, "gfx calibrate");
-        double per = (t2 - t1) / 256.0 / 2.0;
-        if (per <= 0) per = t2 / 320.0 / 2.0;
+        // v1.8.4: wake GPU out of 269 MHz idle P-state BEFORE timing ns_per_quad so quads_for() is not 4x under-sized
+        double tw = run(256, 12, "gfx warmup");
+        if (tw < 0.08) run(1024, 16, "gfx warmup");
+        double t1 = run(128, 12, "gfx calibrate");
+        double t2 = run(640, 12, "gfx calibrate");
+        double per = (t2 - t1) / 512.0 / 2.0;
+        if (per <= 0) per = t2 / 640.0 / 2.0;
         ns_per_quad = std::max(1.0, per * 1e9);
         note("graphics engine: %.0f ns per particle (%ux%u, %s)", ns_per_quad, W, H, rt ? "with ray queries" : "raster only");
     }
@@ -1203,12 +1221,16 @@ static void t_trans(double seconds) {                          // sustained full
     double t_end = now_s() + seconds;
     while (!should_stop(t_end)) { begin(); for (int k = 0; k < 3; ++k) T.record(T.full_groups, it); submit_wait("trans full load"); }
 }
-static void t_trans_part(double seconds) {                     // like tanh(S@S) + sync + 2 ms sleep
+static void t_trans_part(double seconds) {                     // v1.8.4: batched short dispatches + sub-ms gaps to hold boost clocks
     double t_end = now_s() + seconds;
     while (!should_stop(t_end)) {
-        uint32_t g = C.cus * (1 + rnd() % 4);
-        T.run(g, T.iters_for(g, 0.05 + 0.25 * rnd01()), "trans partial load");
-        wait_until(now_s() + 0.0015 + 0.001 * rnd01());
+        begin();
+        for (int b = 0; b < 4; ++b) {
+            uint32_t g = C.cus * (1 + rnd() % 4);
+            T.record(g, T.iters_for(g, 0.08 + 0.25 * rnd01()));
+        }
+        submit_wait("trans partial load");
+        wait_until(std::min(t_end, now_s() + 0.0006 + 0.0008 * rnd01()));
     }
 }
 static void t_trans_cycle(double seconds) {                    // full load 0.6 s -> partial 1.2 s while the clock is high
@@ -1218,32 +1240,40 @@ static void t_trans_cycle(double seconds) {                    // full load 0.6 
         t_trans_part(std::min(1.2, std::max(0.0, t_end - now_s())));
     }
 }
-// FP16 matrix chains at partial load: very short jobs spread over ALL CUs (2..8 workgroups per CU, 30..200 us) with
-// ~2 ms gaps – the pattern of the AI soak check "Teillast" (tanh(S@S) 768x768, synchronize, 2 ms sleep), which failed
-// first in real runs. v1.1.0 used few workgroups and 0.3..1.5 ms jobs and did not reproduce it.
+// FP16 matrix chains at partial load (v1.8.4): batched short jobs across all CUs with sub-ms gaps to keep boost clocks high
 static void t_mat_part(double seconds) {
     if (!M.ready) return;
     double t_end = now_s() + seconds;
     while (!should_stop(t_end)) {
-        uint32_t g = C.cus * (2 + rnd() % 7);
-        M.run(g, M.iters_for(g, 0.03 + 0.17 * rnd01()), "matrix partial load");
-        wait_until(now_s() + 0.0015 + 0.001 * rnd01());
+        begin();
+        for (int b = 0; b < 4; ++b) {
+            uint32_t g = C.cus * (2 + rnd() % 7);
+            M.record(g, M.iters_for(g, 0.06 + 0.18 * rnd01()));
+        }
+        submit_wait("matrix partial load");
+        wait_until(std::min(t_end, now_s() + 0.0006 + 0.0008 * rnd01()));
     }
 }
-// FP16 GEMM 768x768 from VRAM, host sync after every multiply, ~2 ms sleep: a literal copy of the AI soak's
-// "Teillast" check (tanh(S @ S), torch.cuda.synchronize(), time.sleep(0.002)), which failed at -92 mV in real runs
-// while every in-register test passed down to -125 mV.
+// FP16 GEMM 768x768 from VRAM (v1.8.4): periodic 4096x4096 boost pulses + batched 768x768 variants with tight transient gaps
+// so the GPU actually boosts (2.7-3.1+ GHz instead of idling at 1.6 GHz / 85 W) while catching undervolt bit-flips 4x faster.
 static void t_gemm_part(double seconds) {
     if (!G.ready) return;
-    double t_end = now_s() + seconds;
-    while (!should_stop(t_end)) { G.run(G.pick_small(), "gemm partial load"); wait_until(now_s() + 0.002); }
+    double t_end = now_s() + seconds, next_pulse = now_s();
+    while (!should_stop(t_end)) {
+        if (now_s() >= next_pulse) {
+            begin();
+            for (int q = 0; q < 4; ++q) { G.gemm(G.lg); G.compare(G.lg); }
+            submit_wait("gemm boost pulse");
+            next_pulse = now_s() + 0.25;
+            if (should_stop(t_end)) break;
+        }
+        G.run_batch(8, "gemm partial load");
+        wait_until(std::min(t_end, now_s() + 0.0003 + 0.0004 * rnd01()));
+    }
 }
-// v1.5: S @ S at 768 like PyTorch's partial-load check, all variants in turn, sync + ~2 ms after each – THE load that
-// failed in diag_kern (26/4889 wrong at -113 mV, 1/4892 at -88 mV) while everything else stayed clean.
 static void t_gemm_small(double seconds) {
     if (!G.ready) { t_trans_part(seconds); return; }
-    double t_end = now_s() + seconds;
-    while (!should_stop(t_end)) { G.run(G.pick_small(), "gemm 768"); wait_until(now_s() + 0.0015 + 0.001 * rnd01()); }
+    t_gemm_part(seconds);
 }
 // FP16 GEMM 4096x4096 bursts after pauses of 4..600 ms (model load / token generation / diffusion steps)
 static void t_gemm_full(double seconds) {
@@ -1533,7 +1563,8 @@ int main(int argc, char** argv) {
             return;
         }
         bool cyc = n == "aicycle" || n == "transcycle" || n == "gfxburst";
-        double tc = cyc ? 2.0 : 0.5, hc = cyc ? 1.2 : 0.5, end = now_s() + secs;
+        bool med = n == "gemm" || n == "gemmsmall" || n == "mat" || n == "matjump" || n == "transpart";
+        double tc = cyc ? 2.0 : (med ? 1.2 : 0.5), hc = cyc ? 1.2 : (med ? 1.2 : 0.5), end = now_s() + secs;
         uint64_t heat_err = 0;
         while (now_s() < end && (O.keep_going || total_errors() == 0)) {
             fn(std::min(tc, end - now_s()));

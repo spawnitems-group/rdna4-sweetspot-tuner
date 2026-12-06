@@ -192,21 +192,32 @@ int main(int argc, char* argv[]) {
                 exitCode = 1;
             } else {
                 if (cmd == "--monitor" && cmdArgc >= 2) {
-                    // --monitor <seconds> [interval_ms]: one JSON line per sample (clock, voltage, power, temps) –
-                    // used to compare how the GPU runs under HIP/ROCm vs. Vulkan (diag_ki_takt.py)
+                    // --monitor <seconds> [interval_ms]: continuous low-overhead telemetry stream (one JSON line per sample)
+                    // used by ADLXTelemetryStream (v3.5.29) to eliminate repeated --status process spawns & catch short boost peaks.
                     double secs = atof(cmdArgv[1]); int iv = cmdArgc >= 3 ? atoi(cmdArgv[2]) : 100;
                     if (iv < 20) iv = 20;
                     IADLXPerformanceMonitoringServicesPtr ps;
                     if (ADLX_SUCCEEDED(sys->GetPerformanceMonitoringServices(&ps)) && ps != nullptr) {
+                        IADLXGPUMetricsPtr warm;
+                        ps->GetCurrentGPUMetrics(gpu, &warm);
+                        Sleep(40);
                         ULONGLONG t0 = GetTickCount64();
                         while ((GetTickCount64() - t0) < (ULONGLONG)(secs * 1000)) {
                             IADLXGPUMetricsPtr m;
                             if (ADLX_SUCCEEDED(ps->GetCurrentGPUMetrics(gpu, &m)) && m != nullptr) {
-                                adlx_int clk = 0, mv = 0, vclk = 0; adlx_double pw = 0, tbp = 0, hs = 0;
+                                adlx_int clk = 0, mv = 0, vclk = 0, fan = 0;
+                                adlx_double pw = 0, tbp = 0, hs = 0, edge = 0;
                                 m->GPUClockSpeed(&clk); m->GPUVoltage(&mv); m->GPUVRAMClockSpeed(&vclk);
-                                m->GPUPower(&pw); m->GPUTotalBoardPower(&tbp); m->GPUHotspotTemperature(&hs);
-                                std::cout << "{\"t\": " << (GetTickCount64() - t0) << ", \"mhz\": " << clk << ", \"mv\": " << mv
-                                          << ", \"vram_mhz\": " << vclk << ", \"w\": " << (tbp > pw ? tbp : pw) << ", \"hotspot\": " << hs << "}" << std::endl;
+                                m->GPUPower(&pw); m->GPUTotalBoardPower(&tbp);
+                                m->GPUHotspotTemperature(&hs); m->GPUTemperature(&edge); m->GPUFanSpeed(&fan);
+                                double finalPower = (tbp > pw) ? tbp : pw;
+                                double finalHotspot = (hs > 5.0) ? hs : edge;
+                                std::cout << "{\"status\": \"ok\", \"t\": " << (GetTickCount64() - t0)
+                                          << ", \"mhz\": " << clk << ", \"gpu_mhz\": " << clk << ", \"gfx_mhz\": " << clk
+                                          << ", \"mv\": " << mv << ", \"vram_mhz\": " << vclk
+                                          << ", \"w\": " << finalPower << ", \"power_w\": " << finalPower
+                                          << ", \"hotspot\": " << finalHotspot << ", \"hotspot_c\": " << finalHotspot
+                                          << ", \"temp_c\": " << edge << ", \"fan_rpm\": " << fan << "}" << std::endl;
                             }
                             Sleep(iv);
                         }

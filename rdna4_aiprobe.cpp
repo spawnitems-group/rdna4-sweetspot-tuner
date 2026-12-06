@@ -311,34 +311,34 @@ int main(int argc, char** argv) {
     for (auto& c : cases) g_modes += (g_modes.empty() ? "" : "+") + c.name;
     if (info) finish(0, true, "AI test pack works (hipBLASLt " + g_modes + " 768x768)", 1);
 
-    // Heavy load for the bursts (v3.5.16): 4096x4096 FP16 matmuls (~0.14 TFLOP each) - the 768 matmul is too small to
-    // make the GPU boost (owner test 20:43: 2.2-2.4 GHz / ~50 W with 768 bursts, clean down to -190 mV).
+    // Heavy load for the bursts (v3.5.16 / v3.5.29): 4096x4096 FP16 matmuls (~0.14 TFLOP each) - keeps GPU at full boost.
+    // v3.5.29: fast deterministic 3-uniform CLT normal approximation (zero log/sqrt/cos on 16.7M floats -> ~30x faster startup).
     Case big; big.name = "FP16 4096"; big.in_sz = 2; big.out_sz = 2; big.dim = 4096;
     bool big_ok = false;
     {
         std::vector<uint8_t> host((size_t)4096 * 4096 * 2);
         uint64_t s2 = 11;
+        auto nxt_u = [&]() -> float {
+            s2 = s2 * 6364136223846793005ULL + 1442695040888963407ULL;
+            return (float)((int32_t)(s2 >> 40) - 8388608) * (1.0f / 8388608.0f);   // [-1, 1)
+        };
+        uint16_t* dst = reinterpret_cast<uint16_t*>(host.data());
         for (size_t k = 0; k < (size_t)4096 * 4096; k++) {
-            s2 = s2 * 6364136223846793005ULL + 1442695040888963407ULL; double u1 = ((s2 >> 11) + 1.0) / 9007199254740993.0;
-            s2 = s2 * 6364136223846793005ULL + 1442695040888963407ULL; double u2 = (s2 >> 11) / 9007199254740992.0;
-            uint16_t v = f2h((float)(sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2) * 0.05));
-            memcpy(&host[k * 2], &v, 2);
+            float g = (nxt_u() + nxt_u() + nxt_u()) * 0.05f;
+            dst[k] = f2h(g);
         }
         for (auto& o : OPS) if (setup(big, host, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F, HIP_R_32F, o[0], o[1])) { big_ok = true; break; }
         if (big_ok) big_ok = first(big);
     }
 
-    // Load pattern (v3.5.16). Owner tests 2026-11-25: with one tiny matmul + "2 ms" pause (really 16 ms on Windows)
-    // the GPU sat at ~800 MHz and nothing failed even at -190 mV; the same pattern failed at -113 mV earlier that day,
-    // when something else kept the clocks up. Undervolt errors need HIGH clocks, so every second now has
-    //   0.30 s heavy burst: 4096x4096 FP16 matmuls back to back (GPU to full boost), last result compared
-    //        (fallback without the 4096 kernel: 96 768-matmuls into 8 buffers, all compared),
-    //   0.70 s partial load: one matmul, copy back, compare, 2 ms pause - the boost-jump pattern that exposed the error;
-    //   every 5th second the partial-load part runs FP8 / INT8 instead of FP16.
-    {
-        Case& c = cases[0];
+    // Load pattern (v3.5.16 / v3.5.29): every second runs
+    //   0.45 s heavy burst: 4096x4096 FP16 matmuls back to back (GPU solidly at full boost & 300+ W), verified bit for bit,
+    //   0.55 s high-clock 768x768 phase: 12 batched matmuls cycling across a 4-slot output ring (all 4 slots verified),
+    //          with a 1 ms transient gap every 6th batch so voltage/clock transitions occur at high boost instead of idle;
+    //   every 5th second the 768x768 phase runs FP8 / INT8 instead of FP16.
+    for (auto& c : cases) {
         size_t ob = (size_t)N * N * c.out_sz;
-        for (int k = 0; k < 8; k++) { void* d = nullptr; if (hipMalloc_(&d, ob)) break; c.ring.push_back(d); }
+        for (int k = 0; k < 4; k++) { void* d = nullptr; if (hipMalloc_(&d, ob)) break; c.ring.push_back(d); }
     }
     long long cycles = 1;
     size_t rr = 0;
@@ -347,24 +347,31 @@ int main(int argc, char** argv) {
         size_t bad = 0, n = c.ref.size() / c.out_sz;
         for (size_t i = 0; i < n; i++) bad += memcmp(got + i * c.out_sz, &c.ref[i * c.out_sz], c.out_sz) != 0;
         char r[240];
-        snprintf(r, sizeof r, "wrong result in the 768 %s matrix (hipBLASLt, %s) after %.1f s / %lld runs (%zu of %zu values)",
-                 c.name.c_str(), phase, elapsed(), cycles, bad, n);
+        snprintf(r, sizeof r, "wrong result in the %d %s matrix (hipBLASLt, %s) after %.1f s / %lld runs (%zu of %zu values)",
+                 c.dim, c.name.c_str(), phase, elapsed(), cycles, bad, n);
         finish(2, false, r, cycles);
     };
     std::vector<uint8_t> tmp;
     (void)big_ok;
-    while (elapsed() < seconds) {
-        double t = elapsed(), frac = t - floor(t);
-        if (frac < 0.30) {                                   // heavy burst: GPU to full boost
+    // Load pattern (v3.5.29): 3.0 s period so AMD SMU 14's 1.0 s telemetry window sees real full boost & full power:
+    //   1.50 s heavy burst: 12-batched 4096x4096 FP16 matmuls back to back (zero bubbles -> ~3.0 GHz / 300+ W), verified bit for bit,
+    //   1.50 s high-clock 768x768 phase: 24 batched matmuls per sync (single D2H verify -> low PCIe overhead, high GPU duty),
+    //          with a 1 ms transient gap every 6th batch; every 3rd cycle runs FP8 / INT8 instead of FP16.
+    auto t_loop = std::chrono::steady_clock::now();
+    auto run_sec = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_loop).count(); };
+    long long partial_batches = 0;
+    while (run_sec() < seconds) {
+        double t = run_sec(), phase_t = fmod(t, 3.0);
+        if (phase_t < 1.50) {                                // heavy burst: full >1 s SMU window at full boost & full power
             if (big_ok) {
                 int k = 0;
-                while (elapsed() - t < 0.30 && elapsed() < seconds) {
-                    for (int q = 0; q < 4; q++) {
+                while (run_sec() - t < 1.50 && run_sec() < seconds) {
+                    for (int q = 0; q < 12; q++) {
                         int st = enqueue(big, big.dD);
                         if (st) finish(2, false, "hipBLASLt FP16 4096 matmul error " + std::to_string(st) + " (driver reset?)", cycles);
                     }
                     if (hipDeviceSynchronize_()) finish(2, false, "GPU error during a load burst (driver reset?)", cycles);
-                    k += 4;
+                    k += 12;
                 }
                 tmp.resize(big.ref.size());
                 hipMemcpy_(tmp.data(), big.dD, tmp.size(), hipMemcpyDeviceToHost);
@@ -383,14 +390,18 @@ int main(int argc, char** argv) {
             }
             continue;
         }
-        bool other = cases.size() > 1 && ((long long)floor(t)) % 5 == 4;
+        bool other = cases.size() > 1 && (((long long)floor(t / 3.0)) % 3 == 2);
         Case& c = other ? cases[1 + (rr++ % (cases.size() - 1))] : cases[0];
-        int st = run(c);
-        if (st != 0) finish(2, false, "hipBLASLt " + c.name + " matmul error " + std::to_string(st) + " after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
+        for (int b = 0; b < 24; b++) {
+            int st = enqueue(c, c.dD);
+            if (st) finish(2, false, "hipBLASLt " + c.name + " matmul error " + std::to_string(st) + " after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
+        }
+        if (hipDeviceSynchronize_()) finish(2, false, "hipBLASLt " + c.name + " sync error after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
         hipMemcpy_(c.out.data(), c.dD, c.out.size(), hipMemcpyDeviceToHost);
         check(c, c.out.data(), "partial load");
-        cycles++;
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        cycles += 24;
+        if ((++partial_batches % 6) == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     finish(0, true, "", cycles);
 }

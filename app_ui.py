@@ -23,7 +23,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.27"
+APP_VERSION = "v3.5.29"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -50,6 +50,7 @@ THEMES = {
         "LED_OK": "#34D399",
         "LED_WARN": "#FBBF24",
         "LED_BAD": "#FB7185",
+        "DANGER_HI": "#E11D48",
         "LED_OFF": "#3E4858",
         "HALO_OK": "#103229",
         "HALO_WARN": "#342912",
@@ -91,6 +92,7 @@ THEMES = {
         "LED_OK": "#059669",
         "LED_WARN": "#D97706",
         "LED_BAD": "#E11D48",
+        "DANGER_HI": "#BE123C",
         "LED_OFF": "#B5BCC5",
         "HALO_OK": "#D1FAE5",
         "HALO_WARN": "#FEF3C7",
@@ -118,7 +120,7 @@ THEMES = {
 CURRENT_THEME = "dark"
 CANVAS = SURFACE = RAISED = SUNKEN = LINE = LINE_STRONG = TEXT = MUTED = FAINT = ""
 ACCENT = ACCENT_HI = ACCENT_INK = ACCENT_SOFT = ACCENT_SOFT_HI = PRIMARY_FG = ""
-LED_OK = LED_WARN = LED_BAD = LED_OFF = HALO_OK = HALO_WARN = HALO_BAD = ""
+LED_OK = LED_WARN = LED_BAD = DANGER_HI = LED_OFF = HALO_OK = HALO_WARN = HALO_BAD = ""
 LOG_BG = LOG_FG = TAG_OK = TAG_ERR = TAG_WARN = TAG_TELE = ""
 TIP_BG = TIP_FG = TIP_BORDER = TOGGLE_THUMB = TOGGLE_THUMB_OFF = ""
 LOGO_TOP = LOGO_LEFT = LOGO_RIGHT = LOGO_CORE_TOP = LOGO_CORE_LEFT = ""
@@ -157,8 +159,6 @@ PRESETS = [
 PHASES = [("baseline", _("Measure")), ("undervolt", _("Voltage")), ("vram", _("Memory")), ("power", _("Power")),
           ("ai_hardening", _("Safety test")), ("completed", _("Done"))]
 PHASE_PROGRESS = {"baseline": 0.08, "undervolt": 0.28, "vram": 0.50, "power": 0.68, "ai_hardening": 0.85, "completed": 1.0}
-TILES = [("uv_mv", _("Voltage offset")), ("vram_mhz", _("VRAM clock")), ("gfx_mhz", _("Core clock")), ("hotspot_c", _("Hotspot")),
-         ("power_w", _("Board power")), ("fan_rpm", _("Fan")), ("gflops", _("Compute")), ("eff", _("Efficiency"))]
 TILES_SHOWN = [("hotspot_c", _("Temperature")), ("power_w", _("Power draw")), ("uv_mv", _("Voltage offset")), ("vram_mhz", _("Memory clock"))]
 PHASE_TEXT = {"baseline": (_("Measuring your card"), _("First the factory values: speed, power and a self-check of all tests.")),
               "undervolt": (_("Finding the lowest safe voltage"), _("Lowering the voltage step by step and checking every result – the card is kept hot.")),
@@ -456,9 +456,9 @@ TIPS = {
                      "(energy-delay optimum) while staying at most 3 % slower than possible."),
     "goal_efficiency": _("Quiet & cool: least energy per frame. Lowers power limit and max clock – often a third less power and "
                        "a much quieter fan, at most 10 % slower. The author's daily profile."),
-    "preset_rock_solid": _("Safest: the biggest safety margin (+24 mV reserve, boost clock trimmed by 100 MHz, longest "
-                         "tests). Best if you play or run AI apps (ComfyUI, Stable Diffusion) every day."),
-    "preset_balanced": _("Standard (recommended): error-free with a solid margin (+14 mV reserve). The right choice for most people."),
+    "preset_rock_solid": _("Safest: the biggest safety margin (+20 mV reserve, 2×4 min hot verification). "
+                         "Best if you play or run AI apps (ComfyUI, Stable Diffusion) every day."),
+    "preset_balanced": _("Standard (recommended): error-free with a solid margin (+12 mV reserve). The right choice for most people."),
     "preset_aggressive": _("Maximum: closest to the limit, small reserve, short tests. For benchmarks – rare crashes in long "
                          "games or AI renders are possible."),
     "start": _("Starts the automatic search: measures your card, lowers the voltage step by step, tests the memory, "
@@ -629,8 +629,36 @@ class SweetSpotApp:
         self._last_status_kind = None
         self._last_status_text = None
         self._last_result_args = None
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.build()
         show_startup_banner(root, self._reveal_main)
+
+    def _center_popup(self, win, y_div=3):
+        """Center a popup over the main window and clamp it inside the visible screen."""
+        win.update_idletasks()
+        rw, rh = win.winfo_reqwidth(), win.winfo_reqheight()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - rw) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - rh) // y_div
+        x = max(8, min(sw - rw - 8, x))
+        y = max(8, min(sh - rh - 48, y))
+        win.geometry(f"+{x}+{y}")
+
+    def on_close(self):
+        """Prevent closing mid-run while test voltages are active on the GPU."""
+        if self.is_running:
+            if not messagebox.askyesno(_("Stop"), _("Really stop? The test so far is lost and the card goes back to factory values."), parent=self.root):
+                return
+            if self.tuner is not None:
+                self.start_btn.config(state="disabled", text=_("Stopping…"), bg=SUNKEN, fg=MUTED)
+                self.set_headline(_("Stopping…"), _("Finishing the current step and putting the card back to factory values."))
+                self.tuner.request_stop()
+                self._close_after_stop = True
+                return
+        if getattr(self, "ai_busy", False):
+            messagebox.showinfo(_("AI test"), _("Please wait until the AI test setup finishes."), parent=self.root)
+            return
+        self.root.destroy()
 
     def _reveal_main(self):
         self.root.deiconify()
@@ -717,6 +745,8 @@ class SweetSpotApp:
             r, st, last = snap["result_args"]
             self.show_result(r, st, last=last)
             self.set_phase("completed")
+            if getattr(self, "tuner", None) and getattr(self.tuner, "last_report_md", None):
+                self.share_row.pack(fill="x", pady=(0, 8), after=self.start_hint)
         else:
             self.set_headline(snap["headline"], snap["subline"])
             self.lastline.config(text=snap["lastline"])
@@ -854,12 +884,14 @@ class SweetSpotApp:
         self.start_hint.pack(fill="x", pady=(0, 8))
         row = tk.Frame(left, bg=CANVAS)
         row.pack(fill="x")
+        self.action_btns = {}
         for i, (txt, cmd, key) in enumerate(((_("Back to factory"), self.reset_to_factory, "undo"),
                                              (_("Stability check …"), self.toggle_check, "check"),
                                              (_("More options …"), self.toggle_advanced, "more"))):
-            tip(self.button(row, txt, cmd, fixed_width=60), TIPS[key]).grid(row=0, column=i, sticky="ew",
-                                                                            padx=(0 if i == 0 else 3, 0 if i == 2 else 3))
+            btn = tip(self.button(row, txt, cmd, fixed_width=60), TIPS[key])
+            btn.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 3, 0 if i == 2 else 3))
             row.columnconfigure(i, weight=1, uniform="actions")
+            self.action_btns[key] = btn
         self.share_row = tk.Frame(left, bg=CANVAS)
         self.btn_share_gl = self.button(self.share_row, _("Share result (GitLab)"), self.share_gitlab)
         self.btn_share_gl.pack(side="left", fill="x", expand=True, padx=(0, 4))
@@ -887,7 +919,6 @@ class SweetSpotApp:
         tk.Frame(cols, bg=LINE, width=1).pack(side="left", fill="y", pady=10)
         inner2 = tk.Frame(cols, bg=SURFACE, width=390)
         inner2.pack(side="left", fill="y", anchor="n")
-        self.adv_body = ow
 
         self._group(inner, _("Graphics memory (VRAM)"))
         self.t_vram = self.option(inner, _("Speed up the memory"), _("Raises the VRAM clock while it stays error-free."), True, self.on_vram_toggle, tipkey="vram")
@@ -908,9 +939,9 @@ class SweetSpotApp:
         seg2.pack(fill="x")
         self.pl_btns = {}
         for key, name in (("auto", _("Automatic")), ("off", _("Don't change")), ("manual", _("Manual"))):
-            b = RoundButton(seg2, text=name, font=F_SMALL, fg=MUTED, bg=SUNKEN, activebackground=LINE, radius=8, pady=5, padx=8)
+            b = RoundButton(seg2, text=name, command=lambda k=key: self.select_power(k), font=F_SMALL, fg=MUTED, bg=SUNKEN,
+                            activebackground=LINE, radius=8, pady=5, padx=8)
             b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
-            b.bind("<Button-1>", lambda _e, k=key: self.select_power(k))
             tip(b, TIPS["pl_" + key])
             self.pl_btns[key] = b
         self.pl_detail = tk.Frame(inner, bg=SURFACE)
@@ -955,9 +986,9 @@ class SweetSpotApp:
         seg3.pack(fill="x", padx=16)
         self.chk_btns, self.check_mode = {}, "stock"
         for key, name in (("stock", _("Factory")), ("tuned", _("Tuned values")), ("custom", _("Own values"))):
-            b = RoundButton(seg3, text=name, font=F_SMALL, fg=MUTED, bg=SUNKEN, activebackground=LINE, radius=8, pady=5, padx=8)
+            b = RoundButton(seg3, text=name, command=lambda k=key: self.select_check(k), font=F_SMALL, fg=MUTED, bg=SUNKEN,
+                            activebackground=LINE, radius=8, pady=5, padx=8)
             b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
-            b.bind("<Button-1>", lambda _e, k=key: self.select_check(k))
             tip(b, TIPS["chk_" + key])
             self.chk_btns[key] = b
         self.own_row = tk.Frame(ci, bg=SURFACE)
@@ -1019,14 +1050,13 @@ class SweetSpotApp:
         self._eta_sec = None
         self._prog_run_start = None
         self._eta_t = None
-        self._prog_est_sec = 240.0
         self._prog_timer_id = None
 
         # four live values everybody understands (the rest stays in the log)
         grid = tk.Frame(right, bg=CANVAS)
         grid.pack(fill="x", pady=(10, 0))
         self.metric_grid = grid
-        self.metric = {k: tk.StringVar(value="–") for k, _ in TILES}
+        self.metric = {k: tk.StringVar(value="–") for k, _ in TILES_SHOWN}
         for i, (key, label) in enumerate(TILES_SHOWN):
             cell = tk.Frame(grid, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
             cell.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
@@ -1050,7 +1080,7 @@ class SweetSpotApp:
         tip(self.info_fan_link, TIPS["fan_edit"])
         tip(self.info_card, lambda: self._info_tip)
         for card, lab in ((self.info_card, self.info_text), (st, self.subline)):
-            card.bind("<Configure>", lambda e, l=lab: l.config(wraplength=max(200, e.width - 40)))
+            card.bind("<Configure>", lambda e, lbl=lab: lbl.config(wraplength=max(200, e.width - 40)))
 
         # technical log (hidden by default)
         dl = tk.Frame(right, bg=CANVAS)
@@ -1126,7 +1156,8 @@ class SweetSpotApp:
     def _torch_python(self):
         """A ROCm PyTorch found by an earlier run (cache written by ai_python_finder) – checked without searching."""
         try:
-            p = open(os.path.join(WORK_DIR, "ai_python.txt"), encoding="utf-8").read().strip()
+            with open(os.path.join(WORK_DIR, "ai_python.txt"), encoding="utf-8") as f:
+                p = f.read().strip()
             return p if p and os.path.exists(p) else None
         except Exception:
             return None
@@ -1212,10 +1243,7 @@ class SweetSpotApp:
                      anchor="w", justify="left", wraplength=360).pack(fill="x", padx=18, pady=(6, 12))
         else:
             tk.Frame(w, bg=SURFACE, height=10).pack(fill="x")
-        w.update_idletasks()
-        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w.winfo_reqwidth()) // 2)
-        y = self.root.winfo_rooty() + 60
-        w.geometry(f"+{x}+{y}")
+        self._center_popup(w, y_div=4)
         apply_titlebar_theme(w)
         w.focus_set()
 
@@ -1235,16 +1263,16 @@ class SweetSpotApp:
         self._update_gpu_controls()
         self.refresh_ai_status()
 
-    def refresh_ai_status(self):
+    def refresh_ai_status(self, popup_note=None):
         gpu_hint = self.selected_gpu.get("name") if isinstance(self.selected_gpu, dict) else None
         gid = self._gpu_id()
         def work():
             gpu = gpu_hint or detect_radeon_gpu_name(gid)
             st = ai_pack.status(WORK_DIR)
-            self.root.after(0, lambda: self._apply_ai_status(gpu, st))
+            self.root.after(0, lambda: self._apply_ai_status(gpu, st, popup_note=popup_note))
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_ai_status(self, gpu, st):
+    def _apply_ai_status(self, gpu, st, popup_note=None):
         self._ai_gpu, self._ai_st = gpu, st
         arch = ai_pack.arch_for_gpu(gpu)
         if st["installed"] and st["probe"] and (arch is None or arch == st["arch"]):
@@ -1268,7 +1296,10 @@ class SweetSpotApp:
             self.ai_text.config(text=_("Recommended for AI apps"), fg=MUTED)
             self.ai_btn.config(text=_("Set up …"))
         if self.ai_win is not None:
-            self._fill_ai_popup()
+            if popup_note:
+                self._fill_ai_popup(popup_note[0], popup_note[1])
+            else:
+                self._fill_ai_popup()
 
     def open_ai_popup(self):
         if self.is_running:
@@ -1285,10 +1316,7 @@ class SweetSpotApp:
         self.ai_body = tk.Frame(w, bg=SURFACE, width=420)
         self.ai_body.pack(fill="both", expand=True, padx=20, pady=16)
         self._fill_ai_popup()
-        w.update_idletasks()
-        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w.winfo_reqwidth()) // 2)
-        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - w.winfo_reqheight()) // 3)
-        w.geometry(f"+{x}+{y}")
+        self._center_popup(w)
         apply_titlebar_theme(w)
         w.focus_set()
 
@@ -1380,7 +1408,7 @@ class SweetSpotApp:
                 gpu_args += ["--gpu", gname]
             r = subprocess.run([exe, "--pack", ai_pack.pack_dir(WORK_DIR)] + list(extra) + gpu_args, capture_output=True, text=True,
                                timeout=timeout, creationflags=CREATE_NO_WINDOW)
-            line = [l for l in (r.stdout or "").splitlines() if l.startswith("{")]
+            line = [ln for ln in (r.stdout or "").splitlines() if ln.startswith("{")]
             return json.loads(line[-1]) if line else {"ok": False, "reason": f"no answer (exit {r.returncode})"}
         except Exception as e:
             return {"ok": False, "reason": str(e)}
@@ -1399,8 +1427,7 @@ class SweetSpotApp:
             note, color = _("The AI test does not run on this PC: {why}").format(why=why), LED_BAD
         else:
             note, color = _("That did not work: {msg}. Check the internet connection and try again.").format(msg=msg), LED_BAD
-        self.refresh_ai_status()
-        self.root.after(400, lambda: self._fill_ai_popup(note, TAG_OK if color == LED_OK else TAG_ERR) if self.ai_win else None)
+        self.refresh_ai_status(popup_note=(note, TAG_OK if color == LED_OK else TAG_ERR))
 
     def ai_selftest(self):
         if self.is_running or self.ai_busy:
@@ -1432,9 +1459,7 @@ class SweetSpotApp:
             return
         ai_pack.remove(WORK_DIR)
         self.write_log("AI test pack removed.")
-        self.refresh_ai_status()
-        if self.ai_win is not None:
-            self.root.after(300, lambda: self._fill_ai_popup(_("Removed.")) if self.ai_win else None)
+        self.refresh_ai_status(popup_note=(_("Removed."), MUTED))
 
     # ------------------------------------------------------------------ small building blocks of the new layout
     def _segment_card(self, parent, title, items, on_select, attr, pady=0):
@@ -1443,9 +1468,9 @@ class SweetSpotApp:
         seg.pack(fill="x", padx=16, pady=(10, 4))
         btns = {}
         for key, name, _hint in items:
-            b = RoundButton(seg, text=name, font=F_BODY, fg=MUTED, bg=SUNKEN, activebackground=LINE, radius=9, pady=8, padx=8)
+            b = RoundButton(seg, text=name, command=lambda k=key: on_select(k), font=F_BODY, fg=MUTED, bg=SUNKEN,
+                            activebackground=LINE, radius=9, pady=8, padx=8)
             b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
-            b.bind("<Button-1>", lambda _e, k=key: on_select(k))
             tip(b, TIPS.get(("goal_" if attr == "goal_btns" else "preset_") + key) or _hint)
             btns[key] = b
         setattr(self, attr, btns)
@@ -1457,9 +1482,9 @@ class SweetSpotApp:
         tk.Label(parent, text=title, font=("Segoe UI Semibold", 9), fg=ACCENT_INK, bg=SURFACE, anchor="w").pack(fill="x", padx=16, pady=(10, 2))
 
     def link(self, parent, text, cmd):
-        l = tk.Label(parent, text=text, font=F_SMALL, fg=ACCENT_INK, bg=parent["bg"], cursor="hand2")
-        l.bind("<Button-1>", lambda _e: cmd())
-        return l
+        lbl = tk.Label(parent, text=text, font=F_SMALL, fg=ACCENT_INK, bg=parent["bg"], cursor="hand2")
+        lbl.bind("<Button-1>", lambda _e: cmd())
+        return lbl
 
     def set_headline(self, title, sub=""):
         self.headline.config(text=title)
@@ -1509,7 +1534,8 @@ class SweetSpotApp:
                           _("About {n} minutes. Every load pattern runs hot; nothing is tuned. Afterwards everything is as before.").format(n=minutes + 2))
         self.share_row.pack_forget()
         self.info_card.pack_forget()
-        self.start_btn.config(state="normal", text=_("Stop"), command=self.stop_tuning, bg=LED_BAD, activebackground="#C22B30", fg="#FFFFFF")
+        self.start_btn.config(state="normal", text=_("Stop"), command=self.stop_tuning,
+                              bg=LED_BAD, activebackground=DANGER_HI, fg="#FFFFFF", activeforeground="#FFFFFF")
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.config(state="disabled")
@@ -1533,6 +1559,9 @@ class SweetSpotApp:
                     self._prog_timer_id = None
                 self.lock(False)
                 self.start_btn.config(state="normal", text=_("Start"), command=self.start_tuning, bg=ACCENT, activebackground=ACCENT_HI, fg=PRIMARY_FG, activeforeground=PRIMARY_FG)
+                if getattr(self, "_close_after_stop", False):
+                    self.root.destroy()
+                    return
                 self.show_check_result()
             self.root.after(0, finish)
 
@@ -1635,7 +1664,7 @@ class SweetSpotApp:
                 cv.create_line(30, y, 430, y, fill=LINE)
                 cv.create_text(16, y, text=f"{sp}%", fill=FAINT, font=("Segoe UI", 7))
             xy = []
-            for tv, sv in zip(tvars, svars):
+            for tv, sv in zip(tvars, svars, strict=False):
                 try:
                     t, sp = int(tv.get()), int(sv.get())
                 except ValueError:
@@ -1669,7 +1698,7 @@ class SweetSpotApp:
             vals = self.FAN_PRESETS[name]
             if len(vals) != len(tvars):
                 return
-            for (t, sp), tv, sv in zip(vals, tvars, svars):
+            for (t, sp), tv, sv in zip(vals, tvars, svars, strict=False):
                 tv.set(str(t))
                 sv.set(str(sp))
         if len(pts) == 5:
@@ -1679,7 +1708,7 @@ class SweetSpotApp:
 
         def apply():
             try:
-                new = [(int(tv.get()), int(sv.get())) for tv, sv in zip(tvars, svars)]
+                new = [(int(tv.get()), int(sv.get())) for tv, sv in zip(tvars, svars, strict=False)]
             except ValueError:
                 messagebox.showwarning(_("Fan curve"), _("Please enter whole numbers."), parent=win)
                 return
@@ -1716,6 +1745,7 @@ class SweetSpotApp:
         row.pack(fill="x", padx=18, pady=14)
         self.button(row, _("Apply"), apply, primary=True).pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.button(row, _("Cancel"), win.destroy).pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self._center_popup(win)
 
     def toggle_details(self):
         self.details_open = not self.details_open
@@ -1729,6 +1759,10 @@ class SweetSpotApp:
 
     def on_vramonly_toggle(self, on):
         if on:
+            if not self.t_vram.get():
+                self.t_vram.value = True
+                self.t_vram._draw()
+                self.on_vram_toggle(True)
             self.vr_row.pack(fill="x", padx=30, pady=(0, 6), after=self.t_vramonly.master)
         else:
             self.vr_row.pack_forget()
@@ -1791,9 +1825,7 @@ class SweetSpotApp:
             if self.adv_open:
                 self.toggle_advanced()
             cw.update_idletasks()
-            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - cw.winfo_reqwidth()) // 2)
-            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - cw.winfo_reqheight()) // 3)
-            cw.geometry(f"+{x}+{y}")
+            self._center_popup(cw)
             cw.deiconify()
             apply_titlebar_theme(cw)
             cw.lift()
@@ -1807,9 +1839,7 @@ class SweetSpotApp:
         ow = self.opt_win
         if self.adv_open:
             ow.update_idletasks()
-            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - ow.winfo_reqwidth()) // 2)
-            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - ow.winfo_reqheight()) // 3)
-            ow.geometry(f"+{x}+{y}")
+            self._center_popup(ow)
             ow.deiconify()
             apply_titlebar_theme(ow)
             ow.lift()
@@ -1880,6 +1910,8 @@ class SweetSpotApp:
                     self.pl_label = tk.Label(row, font=("Bahnschrift", 13, "bold"), fg=TEXT, bg=SURFACE)
                     self.pl_label.pack(side="left", expand=True)
             self.bump_power(0)
+        if hasattr(self, "start_hint"):
+            self.update_start_hint()
 
     def bump_power(self, step):
         if self.is_running:
@@ -2005,21 +2037,12 @@ class SweetSpotApp:
                 self.set_phase(data["phase"])
             if data.get("uv_mv") is not None and "uv_mv" in data:
                 m["uv_mv"].set(f"{int(data['uv_mv'])} mV")
-            if data.get("gfx_mhz"):
-                m["gfx_mhz"].set(f"{data['gfx_mhz']} MHz")
             if data.get("vram_mhz"):
                 m["vram_mhz"].set(f"{data['vram_mhz']} MHz")
             if data.get("hotspot_c") is not None and "hotspot_c" in data:
                 m["hotspot_c"].set(f"{int(data['hotspot_c'])} °C")
             if data.get("power_w") is not None and "power_w" in data:
                 m["power_w"].set(f"{int(data['power_w'])} W")
-            if data.get("gflops"):
-                m["gflops"].set(f"{data['gflops']}")
-            if data.get("eff"):
-                m["eff"].set(f"{data['eff']} GF/W")
-            fan = getattr(self.tuner, "last_fan", 0) if self.tuner else 0
-            if fan:
-                m["fan_rpm"].set(f"{fan} RPM")
         self.root.after(0, _update)
 
     def write_log(self, line):
@@ -2049,6 +2072,10 @@ class SweetSpotApp:
         self.is_running = running
         if hasattr(self, "check_btn"):
             self.check_btn.config(state="disabled" if running else "normal")
+        for key in ("undo", "check"):
+            btn = getattr(self, "action_btns", {}).get(key)
+            if btn is not None:
+                btn.config(state="disabled" if running else "normal")
         if hasattr(self, "theme_btn"):
             self.theme_btn.config(state="disabled" if running else "normal")
         if hasattr(self, "lang_btn"):
@@ -2078,7 +2105,8 @@ class SweetSpotApp:
         self.skipped = set() if self.power_mode == "auto" else {"power"}
         self.set_phase("baseline")
         self.share_row.pack_forget()
-        self.start_btn.config(state="normal", text=_("Stop"), command=self.stop_tuning, bg=LED_BAD, activebackground="#C22B30", fg="#FFFFFF")
+        self.start_btn.config(state="normal", text=_("Stop"), command=self.stop_tuning,
+                              bg=LED_BAD, activebackground=DANGER_HI, fg="#FFFFFF", activeforeground="#FFFFFF")
         self.info_card.pack_forget()
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
@@ -2105,6 +2133,9 @@ class SweetSpotApp:
                         pass
                     self._prog_timer_id = None
                 self.lock(False)
+                if getattr(self, "_close_after_stop", False):
+                    self.root.destroy()
+                    return
                 if ok:
                     self._target_prog = 1.0
                     self._eta_sec = 0
@@ -2178,6 +2209,7 @@ class SweetSpotApp:
         self.button(row, _("Close selected & start"), lambda: do(True), primary=True).pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.button(row, _("Start anyway"), lambda: do(False)).pack(side="left", fill="x", expand=True, padx=4)
         self.button(row, _("Cancel"), win.destroy).pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self._center_popup(win)
         self.root.wait_window(win)
         return result["go"]
 
@@ -2262,34 +2294,6 @@ class SweetSpotApp:
         except ValueError:
             return 10
 
-    def vram_test(self):
-        """VRAM pattern test + bandwidth per minute at the CURRENT settings (no tuning) – for manual VRAM/ECC testing."""
-        if self.is_running:
-            return
-        try:
-            minutes = max(1, min(240, int(self.vram_min.get())))
-        except ValueError:
-            minutes = 10
-        self.lock(True)
-        self.log_text.config(state="normal"); self.log_text.delete("1.0", "end"); self.log_text.config(state="disabled")
-        self.vram_stop = threading.Event()
-        self.start_btn.config(state="normal", text=_("Stop VRAM test"), command=self.vram_stop.set, bg=LED_BAD, activebackground="#C22B30", fg="#FFFFFF")
-
-        def worker():
-            try:
-                t = RDNA4AutoTuner(log_callback=self.append_log, telemetry_callback=self.on_telemetry,
-                                   gpu_id=self._gpu_id(), pci_bus=self._pci_bus())
-                extra = ["--pci-bus", str(self._pci_bus())] if self._pci_bus() is not None else []
-                smart_engine.manual_vram_test(WORK_DIR, minutes, self.append_log, t.smart_driver_reset_since, self.vram_stop, extra_args=extra)
-            except Exception as e:
-                self.append_log(f"[ERROR] VRAM test aborted: {e}")
-
-            def finish():
-                self.lock(False)
-                self.start_btn.config(state="normal", text=_("Start"), command=self.start_tuning, bg=ACCENT, activebackground=ACCENT_HI, fg=PRIMARY_FG, activeforeground=PRIMARY_FG)
-            self.root.after(0, finish)
-        threading.Thread(target=worker, daemon=True).start()
-
     def reset_to_factory(self):
         if self.is_running:
             return
@@ -2313,6 +2317,11 @@ class SweetSpotApp:
                 pass
             if hasattr(self, "info_card"):
                 self.info_card.pack_forget()
+            if hasattr(self, "share_row"):
+                self.share_row.pack_forget()
+            if hasattr(self, "start_btn"):
+                self.start_btn.config(state="normal", text=_("Start"), command=self.start_tuning,
+                                      bg=ACCENT, activebackground=ACCENT_HI, fg=PRIMARY_FG, activeforeground=PRIMARY_FG)
             self._last_result_args = None
             self.write_log("[OK] GPU reset to factory values. Logon tasks removed.")
             self.set_headline(_("Back to factory settings"), _("Your card runs exactly as it came from the factory. Nothing is applied at Windows start."))

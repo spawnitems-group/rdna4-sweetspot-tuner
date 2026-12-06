@@ -1,6 +1,11 @@
 """Offline test of smart_engine.py with a simulated GPU (no hardware needed).
 Usage: python tests/run_sim.py <rock_solid|balanced|aggressive> [seed]   (Windows + Linux/macOS)"""
-import json, os, sys, threading, random, tempfile
+import json
+import os
+import random
+import sys
+import tempfile
+import threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import smart_engine as se

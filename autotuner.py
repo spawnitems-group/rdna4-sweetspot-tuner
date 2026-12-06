@@ -49,7 +49,8 @@ def _ai_python_candidates():
             continue
         envs = ["venv_rocm102", "venv_rocm"]
         try:
-            active = open(os.path.join(r, "07_Studio", "data", "comfy_umgebung.txt"), encoding="utf-8").read().strip()
+            with open(os.path.join(r, "07_Studio", "data", "comfy_umgebung.txt"), encoding="utf-8") as f:
+                active = f.read().strip()
             if active:
                 envs.insert(0, active)
         except Exception:
@@ -567,21 +568,31 @@ class RDNA4AutoTuner:
             except Exception:
                 pass
 
-    def _clock_note(self, clks, pws):
-        """v3.5.17: how hard did the AI test drive the GPU? Undervolt errors need high clocks - on the owner's card the
-        AI test ran at ~2.2 GHz one evening and passed even at -163 mV. Logs the reached clock/power and warns when the
-        test peaked far below the highest clock this run has seen under the tuner's own load."""
-        clks = sorted(c for c in clks if c > 300)
+    def _clock_note(self, clks, pws, label="AI test"):
+        """v3.5.17 / v3.5.29: how hard did the AI test drive the GPU? Filters out startup idle samples (< 45 W)
+        when active load samples exist so DLL/PyTorch setup never skews p90, and scales the power threshold
+        relative to the GPU's baseline power (supports 160 W RX 9060 XT through 340+ W RX 9070 XT)."""
+        if clks and pws and len(clks) == len(pws):
+            pairs = [(c, p) for c, p in zip(clks, pws, strict=False) if c > 300]
+            active = [(c, p) for c, p in pairs if p >= 45.0]
+            use = active if active else pairs
+            clks = sorted(c for c, _ in use)
+            pws_use = [p for _, p in use]
+        else:
+            clks = sorted(c for c in clks if c > 300)
+            pws_use = list(pws or [])
         if not clks:
             return ""
         top = clks[-1]
         p90 = clks[int(0.9 * (len(clks) - 1))]
-        pmax = max(pws) if pws else 0
+        pmax = max(pws_use) if pws_use else (max(pws) if pws else 0)
         ref = getattr(self, "_max_gfx_seen", 0)
-        self.log(f"    AI test load: GPU clock up to {top} MHz (90 % of readings <= {p90} MHz), power up to {int(pmax)} W"
+        base_pwr = float((getattr(self, "state", None) or {}).get("baseline_power_w") or 0)
+        pwr_floor = max(120.0, base_pwr * 0.72) if base_pwr > 80 else 175.0
+        self.log(f"    {label} load: GPU clock up to {top} MHz (90 % of readings <= {p90} MHz), power up to {int(pmax)} W"
                  + (f" - highest clock in this run so far: {ref} MHz" if ref else ""))
-        if ref and top < 0.85 * ref:
-            self.log(f"    [!] The GPU did not boost during the AI test ({top} MHz vs {ref} MHz under the tuner's own load). "
+        if ref and top < 0.85 * ref and pmax < pwr_floor:
+            self.log(f"    [!] The GPU did not boost during the {label} ({top} MHz, {int(pmax)} W vs {ref} MHz under the tuner's own load). "
                      "Its result is less meaningful - the tuner's own tests and the reserve still apply. "
                      "Close other GPU apps and check the Windows power plan if this repeats.")
             return f" | GPU only up to {top} MHz (low)"
@@ -670,9 +681,9 @@ class RDNA4AutoTuner:
             f"-ErrorAction SilentlyContinue | Where-Object {{ {where} }}); $e.Count; "
             "$e | Select-Object -First 3 | ForEach-Object { $_.ProviderName + ' ' + $_.Id + ' (level ' + $_.Level + ')' }"
         )
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=12,
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, errors="replace", timeout=12,
                              creationflags=CREATE_NO_WINDOW)
-        lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]
+        lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
         return (int(lines[0]) if lines and lines[0].isdigit() else 0), lines[1:]
 
     def smart_crash_info(self, since_epoch):
@@ -688,26 +699,26 @@ class RDNA4AutoTuner:
             "else { $_.ProviderName + ' ' + $_.Id } }"
         )
         try:
-            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=15,
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, errors="replace", timeout=15,
                                  creationflags=CREATE_NO_WINDOW)
         except Exception:
             return ""
-        lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]
+        lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
         out = []
-        for l in lines:
-            if l.startswith("KP41 "):
-                code = l[5:]
+        for ln in lines:
+            if ln.startswith("KP41 "):
+                code = ln[5:]
                 if code in ("0", ""):
                     out.append("Kernel-Power 41 without a blue screen = sudden power-off / hard reset (power supply protection "
                                "or reset button)")
                 else:
                     gpu = " – GPU driver timeout" if code.upper() in ("116", "117", "141") else ""
                     out.append(f"Kernel-Power 41 after a blue screen (stop code 0x{code}{gpu})")
-            elif "WHEA" in l:
-                out.append(f"hardware error reported ({l})")
-            elif l.endswith(" 4101"):
+            elif "WHEA" in ln:
+                out.append(f"hardware error reported ({ln})")
+            elif ln.endswith(" 4101"):
                 out.append("GPU driver reset (Display 4101)")
-            elif l.endswith(" 6008"):
+            elif ln.endswith(" 6008"):
                 out.append("unexpected shutdown (EventLog 6008)")
         seen = []
         for o in out:
@@ -906,39 +917,52 @@ class RDNA4AutoTuner:
 
         def _async_telemetry_poller():
             t_poll_start = time.time()
-            while not stop_tele.is_set():
-                t_data = self.call_bridge(["--status"], quiet=True)
-                if "error" not in t_data:
-                    clk = t_data.get("gfx_mhz", 0)
-                    pwr = t_data.get("power_w", 0)
-                    hs = t_data.get("hotspot_c", 0)
-                    vram_c = t_data.get("vram_mhz", self.state["current_vram_mhz"])
-                    with tele_lock:
-                        if clk > 1000:
-                            all_clocks.append(clk)
-                            self.last_valid_clk = clk
-                            if not in_chopper_phase.is_set():
-                                sustained_clocks.append(clk)
-                        if pwr > 90 and not in_chopper_phase.is_set():
-                            sustained_powers.append(pwr)
-                            self.last_valid_pwr = int(pwr)
-                    self.note_telemetry(t_data)
-                    # v3.5.27: hard cutoff at >= 100 C (2 hits ~0.44 s); 6 s fan ramp-up grace window at 94-99 C
-                    # (14 hits ~3.1 s), steady-state 8 hits (~1.8 s) so Zero-RPM curves can spin up without false aborts.
-                    hard_hits[0] = hard_hits[0] + 1 if (smart_engine.HARD_HOTSPOT_C <= hs < 130) else 0
-                    hot_hits[0] = hot_hits[0] + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
-                    need_hits = 14 if (time.time() - t_poll_start) < smart_engine.FAN_RAMP_GRACE_S else 8
-                    if hard_hits[0] >= 2 or hot_hits[0] >= need_hits:
-                        thermal_abort.set()
-                    self.emit_telemetry(
-                        gfx_mhz=clk if clk > 1000 else self.last_valid_clk,
-                        vram_mhz=vram_c,
-                        hotspot_c=hs,
-                        power_w=pwr if pwr > 90 else self.last_valid_pwr,
-                        uv_mv=self.state["current_uv_mv"],
-                        phase=self.state["phase"]
-                    )
-                time.sleep(0.22)
+            stream = self.smart_telemetry_stream(max(15, duration_sec + 30), 150)
+            try:
+                while not stop_tele.is_set():
+                    samples = stream.drain() if stream is not None else []
+                    if not samples:
+                        if stream is not None:
+                            cur = stream.latest()
+                            samples = [cur] if cur else []
+                        else:
+                            t0 = self.call_bridge(["--status"], quiet=True)
+                            samples = [t0] if ("error" not in t0) else []
+                    for t_data in samples:
+                        if "error" in t_data:
+                            continue
+                        clk = t_data.get("gfx_mhz", 0)
+                        pwr = t_data.get("power_w", 0)
+                        hs = t_data.get("hotspot_c", 0)
+                        vram_c = t_data.get("vram_mhz", self.state["current_vram_mhz"])
+                        with tele_lock:
+                            if clk > 1000:
+                                all_clocks.append(clk)
+                                self.last_valid_clk = clk
+                                if not in_chopper_phase.is_set():
+                                    sustained_clocks.append(clk)
+                            if pwr > 90 and not in_chopper_phase.is_set():
+                                sustained_powers.append(pwr)
+                                self.last_valid_pwr = int(pwr)
+                        self.note_telemetry(t_data)
+                        hard_hits[0] = hard_hits[0] + 1 if (smart_engine.HARD_HOTSPOT_C <= hs < 130) else 0
+                        hot_hits[0] = hot_hits[0] + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
+                        need_hits = (20 if stream is not None else 14) if (time.time() - t_poll_start) < smart_engine.FAN_RAMP_GRACE_S else (10 if stream is not None else 8)
+                        hard_need = 3 if stream is not None else 2
+                        if hard_hits[0] >= hard_need or hot_hits[0] >= need_hits:
+                            thermal_abort.set()
+                        self.emit_telemetry(
+                            gfx_mhz=clk if clk > 1000 else self.last_valid_clk,
+                            vram_mhz=vram_c,
+                            hotspot_c=hs,
+                            power_w=pwr if pwr > 90 else self.last_valid_pwr,
+                            uv_mv=self.state["current_uv_mv"],
+                            phase=self.state["phase"]
+                        )
+                    time.sleep(0.18 if stream is not None else 0.22)
+            finally:
+                if stream is not None:
+                    stream.close()
 
         poller_thread = threading.Thread(target=_async_telemetry_poller, daemon=True)
 
@@ -997,7 +1021,7 @@ class RDNA4AutoTuner:
 
                 sample_gbps = []
                 dispatches_per_trial = 24
-                for trial in range(6):
+                for trial in range(7):
                     gl["glUniform1f"](loc_scale, ctypes.c_float(0.1250001 + trial * 0.000001))
                     gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
                     for _ in range(dispatches_per_trial):
@@ -1012,7 +1036,7 @@ class RDNA4AutoTuner:
                     bytes_moved = dispatches_per_trial * (320.0 * 1024.0 * 1024.0)
                     sample_gbps.append((bytes_moved / sec) / 1e9)
 
-                warm_trials = sample_gbps[2:]
+                warm_trials = sample_gbps[3:]
                 warm_sorted = sorted(warm_trials)
                 warm_min = warm_sorted[0]
                 warm_max = warm_sorted[-1]
@@ -1293,19 +1317,24 @@ class RDNA4AutoTuner:
 
     def run_ai_stress(self, seconds):
         """Echter KI-Stresstest (ROCm-PyTorch oder KI-Testpaket). Rückgabe: ('pass'|'fail'|'skip'|'thermal', Text).
-        v3.5.16: with PyTorch AND the AI test pack, a third of the time runs the pack (FP16 + FP8 + INT8 matrices on the
-        matrix cores), the rest PyTorch (FP16 + VAE convolution + VRAM) - both must pass."""
+        v3.5.16 / v3.5.29: in fast probe mode (RDNA4_AI_PROBE=1) with the native AI test pack ready, run rdna4_aiprobe
+        directly (~0.4 s startup, FP16+FP8+INT8+4096 bursts) instead of paying ~15 s PyTorch import on every 10 mV step.
+        Full soak / pre-check runs BOTH rdna4_aiprobe and full PyTorch (11 GB VRAM + attention + VFI + RAM<->VRAM)."""
         kind, what = self.ai_engine()
         if not kind:
             return "skip", what
         if kind == "torch":
             import ai_pack
             if ai_pack.ready(WORK_DIR, self._active_gpu_name()):
-                n = max(20, int(seconds) // 3)
+                if os.environ.get("RDNA4_AI_PROBE") == "1":
+                    return self._run_ai_proc("native", ai_pack.probe_exe(WORK_DIR), seconds)
+                if os.environ.get("RDNA4_AI_SKIP_NATIVE") == "1":
+                    return self._run_ai_proc("torch", what, seconds)
+                n = min(15, max(10, int(seconds) // 2)) if int(seconds) <= 30 else max(20, int(seconds) // 3)
                 v1, d1 = self._run_ai_proc("native", ai_pack.probe_exe(WORK_DIR), n)
                 if v1 not in ("pass", "skip"):
                     return v1, d1
-                v2, d2 = self._run_ai_proc("torch", what, max(10, int(seconds) - n))
+                v2, d2 = self._run_ai_proc("torch", what, max(12, int(seconds) - n))
                 return v2, (f"{d2} + {d1}" if v2 == "pass" and v1 == "pass" else d2)
         return self._run_ai_proc(kind, what, seconds)
 
@@ -1335,39 +1364,60 @@ class RDNA4AutoTuner:
             return "skip", f"Start fehlgeschlagen: {e}"
         thermal = False
         hot_hits = 0
+        hard_hits = 0
         last_note = t0
         clks, pws = [], []
         self._in_ai_test = True
-        while proc.poll() is None:
-            if self.stop_event.is_set():
-                proc.kill()
-                self._in_ai_test = False
-                return "aborted", "Aborted by user"
-            time.sleep(1.5)
-            tele = self.call_bridge(["--status"], quiet=True)
-            if "error" not in tele:
-                hs = tele.get("hotspot_c", 0)
-                self.emit_telemetry(gfx_mhz=tele.get("gfx_mhz", 0), vram_mhz=tele.get("vram_mhz", self.state["current_vram_mhz"]),
-                                    hotspot_c=hs, power_w=tele.get("power_w", 0), uv_mv=self.state["current_uv_mv"],
-                                    phase=self.state["phase"])
-                self.note_telemetry(tele)
-                clks.append(int(tele.get("gfx_mhz", 0) or 0)); pws.append(float(tele.get("power_w", 0) or 0))
-                hot_hits = hot_hits + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
-                if hot_hits >= THERMAL_CONFIRM_SAMPLES:
-                    thermal = True
+        stream = self.smart_telemetry_stream(int(seconds) + 260, 150)
+        poll_sleep = 0.25 if stream is not None else 0.5
+        hard_need = 3 if stream is not None else 2
+        grace_need = 20 if stream is not None else 10
+        steady_need = 10 if stream is not None else 6
+        try:
+            while proc.poll() is None:
+                if self.stop_event.is_set():
                     proc.kill()
+                    return "aborted", "Aborted by user"
+                time.sleep(poll_sleep)
+                samples = stream.drain() if stream is not None else []
+                if not samples:
+                    if stream is not None:
+                        cur = stream.latest()
+                        samples = [cur] if cur else []
+                    else:
+                        t_s = self.call_bridge(["--status"], quiet=True)
+                        samples = [t_s] if ("error" not in t_s) else []
+                for tele in samples:
+                    if "error" in tele:
+                        continue
+                    hs = tele.get("hotspot_c", 0)
+                    self.emit_telemetry(gfx_mhz=tele.get("gfx_mhz", 0), vram_mhz=tele.get("vram_mhz", self.state["current_vram_mhz"]),
+                                        hotspot_c=hs, power_w=tele.get("power_w", 0), uv_mv=self.state["current_uv_mv"],
+                                        phase=self.state["phase"])
+                    self.note_telemetry(tele)
+                    clks.append(int(tele.get("gfx_mhz", 0) or 0)); pws.append(float(tele.get("power_w", 0) or 0))
+                    hard_hits = hard_hits + 1 if (smart_engine.HARD_HOTSPOT_C <= hs < 130) else 0
+                    hot_hits = hot_hits + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
+                    need_hits = grace_need if (time.time() - t0) < smart_engine.FAN_RAMP_GRACE_S else steady_need
+                    if hard_hits >= hard_need or hot_hits >= need_hits:
+                        thermal = True
+                        proc.kill()
+                        break
+                if thermal:
                     break
-            if time.time() - last_note > 30:
-                last_note = time.time()
-                self.log(f"    ... AI soak running ({format_soak_progress(int(time.time() - t0), int(seconds))})")
-            if time.time() - t0 > seconds + 240:          # hängt -> als instabil werten
-                proc.kill()
-                self._in_ai_test = False
-                return "fail", "KI-Stresstest hängt (Zeitüberschreitung)"
-        self._in_ai_test = False
+                if time.time() - last_note > 30:
+                    last_note = time.time()
+                    self.log(f"    ... AI soak running ({format_soak_progress(int(time.time() - t0), int(seconds))})")
+                if time.time() - t0 > seconds + 240:          # hängt -> als instabil werten
+                    proc.kill()
+                    return "fail", "KI-Stresstest hängt (Zeitüberschreitung)"
+        finally:
+            self._in_ai_test = False
+            if stream is not None:
+                stream.close()
         if thermal:
             return "thermal", f"Hotspot-Grenze {MAX_HOTSPOT_TEMP_C}°C erreicht"
-        clock_txt = self._clock_note(clks, pws)
+        clock_txt = self._clock_note(clks, pws, label="AI pack" if kind == "native" else "PyTorch AI")
         rc = proc.returncode
         info = {}
         try:
@@ -1411,11 +1461,13 @@ class RDNA4AutoTuner:
 
     def cooldown_gate(self, target_c=60.0, max_wait_sec=18):
         """Wait until hotspot cools near baseline (requiring consecutive cool samples so a brief post-load drop
-        on a heat-soaked cooler does not immediately trigger another thermal cutoff)."""
+        on a heat-soaked cooler does not immediately trigger another thermal cutoff; exits immediately on stop)."""
         t0 = time.time()
         need_cool = 3 if max_wait_sec >= 25 else 2
         cool_hits = 0
         while time.time() - t0 < max_wait_sec:
+            if self.stop_event.is_set():
+                return
             tele = self.call_bridge(["--status"], quiet=True)
             hs = tele.get("hotspot_c", 0)
             if 0 < hs <= target_c:
@@ -1424,7 +1476,10 @@ class RDNA4AutoTuner:
                     return
             else:
                 cool_hits = 0
-            time.sleep(1.5)
+            for _ in range(3):
+                if self.stop_event.is_set():
+                    return
+                time.sleep(0.5)
 
     def ab_compute(self, final_uv, final_vram):
         """v3.5.11 (owner logs 2026-11-24: factory measured at the START on a 48-55 °C card, tuned at the END on a hot card
@@ -1797,7 +1852,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 "if (-not $v) { $v = ($c | Select-Object -First 1).DriverVersion }; $v"
             )
             r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                               capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+                               capture_output=True, text=True, errors="replace", timeout=15, creationflags=CREATE_NO_WINDOW)
             return r.stdout.strip() or None
         except Exception:
             return None
@@ -1957,6 +2012,83 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
         self.emit_telemetry(hotspot_c=t.get("hotspot_c"), power_w=t.get("power_w"), gfx_mhz=t.get("gpu_mhz"))
         return {"power_w": t.get("power_w"), "gpu_mhz": t.get("gpu_mhz"), "hotspot_c": t.get("hotspot_c")}
 
+    def smart_telemetry_stream(self, seconds=120, interval_ms=150):
+        """Persistent zero-spawn ADLX --monitor telemetry stream (v3.5.29). Returns a stream object with
+        .latest() / .drain() / .close() or None if the bridge executable is unavailable."""
+        if not os.path.exists(BRIDGE_EXE):
+            return None
+        cmd = [BRIDGE_EXE]
+        if self.gpu_id is not None:
+            cmd += ["--gpu", str(self.gpu_id)]
+        cmd += ["--monitor", str(max(5, int(seconds) + 5)), str(max(50, int(interval_ms)))]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, errors="replace", bufsize=1, creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            return None
+        tuner = self
+
+        class _Stream:
+            def __init__(self, p):
+                self._p = p
+                self._lock = threading.Lock()
+                self._buf = []
+                self._last = None
+                self._th = threading.Thread(target=self._read, daemon=True)
+                self._th.start()
+
+            def _read(self):
+                try:
+                    for raw in self._p.stdout:
+                        line = raw.strip()
+                        if not line.startswith("{"):
+                            continue
+                        try:
+                            d = json.loads(line)
+                        except ValueError:
+                            continue
+                        if "gpu_mhz" not in d and "mhz" in d:
+                            d["gpu_mhz"] = d["gfx_mhz"] = d["mhz"]
+                        if "power_w" not in d and "w" in d:
+                            d["power_w"] = d["w"]
+                        if "hotspot_c" not in d and "hotspot" in d:
+                            d["hotspot_c"] = d["hotspot"]
+                        tuner.note_telemetry(d)
+                        tuner.emit_telemetry(hotspot_c=d.get("hotspot_c"), power_w=d.get("power_w"), gfx_mhz=d.get("gpu_mhz"))
+                        with self._lock:
+                            self._last = d
+                            self._buf.append(d)
+                except Exception:
+                    pass
+
+            def drain(self):
+                with self._lock:
+                    out = list(self._buf)
+                    self._buf.clear()
+                    return out
+
+            def latest(self):
+                with self._lock:
+                    return dict(self._last) if self._last else None
+
+            def close(self):
+                try:
+                    if self._p.poll() is None:
+                        self._p.terminate()
+                        try:
+                            self._p.wait(timeout=1.0)
+                        except Exception:
+                            self._p.kill()
+                except Exception:
+                    pass
+                try:
+                    if self._p.stdout:
+                        self._p.stdout.close()
+                except Exception:
+                    pass
+
+        return _Stream(proc)
+
     def smart_driver_reset_since(self, t0):
         return self.check_windows_tdr_or_whea_errors(int(max(5, time.time() - t0 + 2)))
 
@@ -2016,7 +2148,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             self._fan_before = cur
             temps = sorted(int(t) for t, _ in cur["curve"])
             speeds = [60, 80, 100, 100, 100, 100, 100, 100][:len(temps)]
-            spec = ",".join(f"{t}:{s}" for t, s in zip(temps, speeds))
+            spec = ",".join(f"{t}:{s}" for t, s in zip(temps, speeds, strict=False))
             r = self._call_bridge(["--set-fan", 0, spec], quiet=True)
             if "error" not in r:
                 self._boost_fan_args = [0, spec]
@@ -2358,6 +2490,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 eng.vram_only_min = int(getattr(self, 'vram_only_min', 0) or 0)
                 res = eng.search()
                 if self.stop_event.is_set():
+                    self._boost_fan_args = None
                     self.call_bridge(["--reset"], quiet=True)
                     self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
                     return False
@@ -2376,21 +2509,24 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     self.state["phase"] = "completed"
                     self.save_state()
                 elif reason in ("not_stable", "factory_unstable", "too_hot"):
+                    self._boost_fan_args = None
                     self.call_bridge(["--reset"], quiet=True)
                     self.state["phase"] = "failed"
                     self.save_state()
                     self.log("=" * 72)
+                    fans_used = getattr(eng, "_harden_fans", False) or getattr(eng, "_sc_hot_retry", False)
                     if reason == "factory_unstable":
                         self.log(" RESULT: the GPU produces wrong results already at FACTORY settings – nothing was tuned.")
                     elif reason == "too_hot":
-                        self.log(f" RESULT: TOO HOT TO VERIFY – the hotspot reached the tuner's limit ({smart_engine.MAX_HOTSPOT_C:.0f} °C) "
-                                 "even with the fans at full speed. Not an instability: improve airflow or choose Quiet & cool, then re-run.")
+                        self.log(f" RESULT: TOO HOT TO VERIFY – the hotspot reached the tuner's limit ({smart_engine.MAX_HOTSPOT_C:.0f} °C)"
+                                 + (" even with the fans at full speed" if fans_used else "")
+                                 + ". Not an instability: improve airflow or choose Quiet & cool, then re-run.")
                     else:
                         self.log(" RESULT: NOT STABLE – no undervolt survived the hardening within the round budget.")
                     self.log("   Factory voltage, VRAM clock and power limit are active; nothing is applied at logon.")
                     self.log("   Tip: previous working values (if any) are archived in the 'history' folder (Adrenalin_Manuelle_Werte_*.txt) – re-apply via Stability check -> Own values.")
                     self.log("=" * 72)
-                    archive_run_outputs(WORK_DIR, gpu_name, self.profile_cfg["label"] + "_NOT_STABLE")
+                    archive_run_outputs(WORK_DIR, gpu_name, f"{self.profile_cfg['label']}_{reason.upper()}")
                     self.open_log_on_failure()
                     return False
                 else:
@@ -2759,6 +2895,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 self.save_state()
                 self._progress_val = 1.0
                 if self.stop_event.is_set():
+                    self._boost_fan_args = None
                     self.call_bridge(["--reset"], quiet=True)
                     self.log("[!] Tuning stopped by user. GPU reset to factory settings.")
                     return False
@@ -2811,14 +2948,15 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             # v3.5.11 (Reddit, tsoltan): after a crash the last TEST value (raw edge, no reserve) stayed applied.
             # Reset like every other failure exit – not smart_reset(), which re-applies the searched power limit.
             try:
+                self._boost_fan_args = None
                 res = self.call_bridge(["--reset"], quiet=True)
                 if isinstance(res, dict) and "error" in res:
-                    self.log("[!] Could not reset the card automatically – press 'Undo – back to factory' "
+                    self.log("[!] Could not reset the card automatically – press 'Back to factory' "
                              "(or 'Reset' in AMD Adrenalin) before you play.")
                 else:
                     self.log("Card reset to factory values after the crash – nothing from this run is applied.")
             except Exception:
-                self.log("[!] Could not reset the card automatically – press 'Undo – back to factory' (or 'Reset' in AMD Adrenalin).")
+                self.log("[!] Could not reset the card automatically – press 'Back to factory' (or 'Reset' in AMD Adrenalin).")
             self.open_log_on_failure()
             return False
 

@@ -19,6 +19,7 @@ import subprocess
 import sys
 
 WIN = os.name == "nt"
+CREATE_NO_WINDOW = 0x08000000 if WIN else 0
 PY_NAMES = ("python.exe",) if WIN else ("python3", "python")
 ENV_DIRS = ("venv", ".venv", "venv_*", "env", ".env", "python_embeded", "python", "envs/*")
 
@@ -39,7 +40,9 @@ def rocm_torch_version(py):
         vf = os.path.join(sp, "torch", "version.py")
         if os.path.isfile(vf):
             try:
-                m = re.search(r"^hip\s*[:=][^=\n]*?=?\s*['\"]([^'\"]+)['\"]", open(vf, encoding="utf-8", errors="ignore").read(), re.M)
+                with open(vf, encoding="utf-8", errors="ignore") as f:
+                    txt = f.read()
+                m = re.search(r"^hip\s*[:=][^=\n]*?=?\s*['\"]([^'\"]+)['\"]", txt, re.M)
                 return m.group(1) if m else ""
             except OSError:
                 return None
@@ -60,7 +63,7 @@ def _candidates(extra_roots=()):
     add(sys.executable if not getattr(sys, "frozen", False) else None)
     if WIN:
         try:   # py launcher lists every registered Python
-            r = subprocess.run(["py", "-0p"], capture_output=True, text=True, timeout=5)
+            r = subprocess.run(["py", "-0p"], capture_output=True, text=True, errors="replace", timeout=5, creationflags=CREATE_NO_WINDOW)
             for line in r.stdout.splitlines():
                 m = re.search(r"([A-Za-z]:\\.*python\.exe)", line)
                 if m:
@@ -97,7 +100,7 @@ def verify(py, timeout=40):
     try:
         r = subprocess.run([py, "-c", "import torch,sys; ok = bool(torch.version.hip) and torch.cuda.is_available(); "
                                       "print(torch.__version__, torch.version.hip, torch.cuda.get_device_name(0) if ok else ''); sys.exit(0 if ok else 1)"],
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, errors="replace", timeout=timeout, creationflags=CREATE_NO_WINDOW)
         return r.returncode == 0, (r.stdout or r.stderr).strip()[-160:]
     except Exception as e:
         return False, str(e)
@@ -109,7 +112,8 @@ def find(work_dir, explicit=None, log=None, extra_roots=()):
     cache = os.path.join(work_dir, "ai_python.txt")
     first = [p for p in (explicit, os.environ.get("RDNA4_AI_PYTHON")) if p]
     try:
-        first.append(open(cache, encoding="utf-8").read().strip())
+        with open(cache, encoding="utf-8") as f:
+            first.append(f.read().strip())
     except OSError:
         pass
     for p in first:
@@ -120,11 +124,12 @@ def find(work_dir, explicit=None, log=None, extra_roots=()):
     rocm = [(p, v) for p in _candidates(extra_roots) for v in [rocm_torch_version(p)] if v]
     say(f"AI soak: {len(rocm)} Python installation(s) with a ROCm build of PyTorch found.")
     rocm.sort(key=lambda pv: [int(x) for x in re.findall(r"\d+", pv[1])[:2]], reverse=True)   # newest ROCm first
-    for p, v in rocm[:4]:
+    for p, _v in rocm[:4]:
         ok, info = verify(p)
         if ok:
             try:
-                open(cache, "w", encoding="utf-8").write(p)
+                with open(cache, "w", encoding="utf-8") as f:
+                    f.write(p)
             except OSError:
                 pass
             return p, info
