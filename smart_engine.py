@@ -202,6 +202,10 @@ class SmartEngine:
         self.vram_oc = vram_oc
         self.use_clock_cap = use_clock_cap
         self.base_vram = int(base_vram)
+        # v3.5.27 (real Linux RX 9070 XT logs): Linux amdgpu reports the real GDDR6 clock (half of Windows
+        # Adrenalin's effective clock, e.g. 1259 MHz vs 2518 MHz). Scale all VRAM search steps, reserves,
+        # hang margins and back-offs by 0.5x on real-clock GPUs so Linux matches Windows granularity.
+        self._vram_scale = 0.5 if 0 < self.base_vram < 1800 else 1.0
         self.vram_max = int(base_vram) + int(vram_max_offset)
         self.uv_floor = int(uv_floor)
         self.gpu_name = gpu_name
@@ -271,6 +275,10 @@ class SmartEngine:
 
     def log(self, msg):
         self.p.log(msg)
+
+    def _vstep(self, mhz):
+        """Scale an effective-MHz VRAM delta (step, reserve, back-off) to the platform's clock domain."""
+        return max(1, int(round(int(mhz) * self._vram_scale)))
 
     def apply(self, uv=None, vram=None):
         if uv is not None:
@@ -345,7 +353,7 @@ class SmartEngine:
             hang.pop("uv", None)
             self.save_profile(hang=hang)
         if hang.get("vram"):
-            cap = int(hang["vram"]) - 25
+            cap = int(hang["vram"]) - self._vstep(25)
             if cap < self.vram_max:
                 self.vram_max = max(self.base_vram, cap)
                 self.log(f"    -> memory search stops at {self.vram_max} MHz ({hang['vram']} MHz hung or collapsed on this card before; "
@@ -893,7 +901,7 @@ class SmartEngine:
         self.preheat("VRAM test")
         ok = _run_marked_vram(mins)
         while not ok and not self.stopped() and vram > self.base_vram:
-            vram = max(self.base_vram, vram - 25)
+            vram = max(self.base_vram, vram - self._vstep(25))
             self.log(f"    -> VRAM test failed – trying {vram} MHz (2 min).")
             self.p.smart_reset()
             self.apply(0, vram)
@@ -1026,7 +1034,7 @@ class SmartEngine:
         hang = dict(self.load_profile().get("hang") or {})
         hang["vram"] = min(int(hang.get("vram") or 99999), int(f))
         self.save_profile(hang=hang)
-        self.vram_max = min(self.vram_max, max(self.base_vram, int(f) - 25))
+        self.vram_max = min(self.vram_max, max(self.base_vram, int(f) - self._vstep(25)))
         return True
 
     def search_vram(self, core_override=None):
@@ -1042,7 +1050,10 @@ class SmartEngine:
         # failed and the memory was blamed. +16 covers the measured overshoot; gfx_core_retry() handles the rest.
         core = min(0, self.uv + int(self.cfg["uv_guard"]) + 16) if core_override is None else int(core_override)
         self._bw_steps = 0
-        self.log(f"VRAM search: 25 MHz steps with on-GPU pattern test + bandwidth (core held at {core} mV – near the "
+        v_step = self._vstep(25)
+        v_bisect = self._vstep(5)
+        v_guard = self._vstep(self.cfg["vram_guard"])
+        self.log(f"VRAM search: {v_step} MHz steps with on-GPU pattern test + bandwidth (core held at {core} mV – near the "
                  "final value + headroom)...")
         self.apply(core, self.base_vram)
         self.preheat("VRAM search")                       # reference and every step measured on a HOT card (v3.5.8)
@@ -1062,7 +1073,7 @@ class SmartEngine:
         drops = 0
         f = self.base_vram
         while not self.stopped():
-            f += 25
+            f += v_step
             if f > self.vram_max:
                 break
             if not self.apply(core, f):
@@ -1115,12 +1126,12 @@ class SmartEngine:
                 drops += 1
                 if drops >= 2:                   # two steps below the best = error correction is eating bandwidth
                     self.log(f"    -> bandwidth knee: {bw:.1f} GB/s < best {best_bw:.1f} GB/s (GDDR error correction).")
-                    bad = f - 25
+                    bad = f - v_step
                     break
         if bad is not None:
             lo, hi = good, bad
-            while hi - lo > 5 and not self.stopped():
-                mid = lo + max(5, ((hi - lo) // 2) // 5 * 5)
+            while hi - lo > v_bisect and not self.stopped():
+                mid = lo + max(v_bisect, ((hi - lo) // 2) // v_bisect * v_bisect)
                 if mid >= hi:
                     break
                 if not self.apply(core, mid):
@@ -1142,8 +1153,8 @@ class SmartEngine:
                 else:
                     hi = mid
             good = lo
-        final = max(self.base_vram, good - int(self.cfg["vram_guard"]))
-        self.log(f"[OK] VRAM edge {good} MHz ({best_bw:.1f} GB/s) -> minus {self.cfg['vram_guard']} MHz preset reserve = {final} MHz.")
+        final = max(self.base_vram, good - v_guard)
+        self.log(f"[OK] VRAM edge {good} MHz ({best_bw:.1f} GB/s) -> minus {v_guard} MHz preset reserve = {final} MHz.")
         # confirm at near-full VRAM
         confirmed = False
         for _ in range(4):
@@ -1155,9 +1166,9 @@ class SmartEngine:
                 self.log(f"[OK] {final} MHz confirmed at {r.get('vram_gb', 0):.1f} GB filled ({self.short(r)}).")
                 confirmed = True
                 break
-            step_down = 10
+            step_down = self._vstep(10)
             if (r.get("collapse") or r["verdict"] == "crash") and final > self.base_vram:
-                step_down = 25
+                step_down = self._vstep(25)
                 self.vram_hard_edge(final, r, max(self.base_vram, final - step_down))
             self.log(f"    -> {final} MHz failed at {self.cfg['vram_fill']} % fill ({self.short(r)}) -> {max(self.base_vram, final - step_down)} MHz")
             if final <= self.base_vram:
@@ -1203,7 +1214,7 @@ class SmartEngine:
                     why = self.short(r)
                     if (r.get("collapse") or r["verdict"] == "crash") and vram > self.base_vram:
                         collapsed = True
-                        self.vram_hard_edge(vram, r, max(self.base_vram, vram - 50))
+                        self.vram_hard_edge(vram, r, max(self.base_vram, vram - self._vstep(50)))
                     # v3.5.12 (Reddit, tsoltan: minute 2 "gfx 32" only at 2563 MHz -> memory lowered to 2538 MHz although
                     # the memory patterns were clean): graphics-only errors -> 10 mV more core, same memory clock, soak
                     # again (Performance at most twice, Balanced / Efficiency once per run). Not in combo_soak (one verdict at fixed values) and not at the factory
@@ -1246,7 +1257,7 @@ class SmartEngine:
             if vram <= self.base_vram:
                 self._soak_base_fail = True           # errors even at the factory memory clock (see combo_soak)
                 return self.base_vram
-            step = 50 if collapsed else 25
+            step = self._vstep(50) if collapsed else self._vstep(25)
             vram = max(self.base_vram, vram - step)
             self.log(f"    -> {why} -> VRAM back to {vram} MHz")
             if collapsed or "crash" in why or "reset" in why:
@@ -1449,13 +1460,13 @@ class SmartEngine:
             self.est["harden"] += (c["confirm_runs"] * (c["confirm_s"] + 5) + c["cold_boost_s"] + 45 + c["preheat_s"] * 0.6
                                    + ((c["ai_s"] + 60) if c["ai_s"] else 0))
             if mem and self.vram_oc and vram > self.base_vram:
-                vram = max(self.base_vram, vram - 15)
+                vram = max(self.base_vram, vram - self._vstep(15))
                 self.log(f" -> memory errors: VRAM back to {vram} MHz")
             else:
                 mult = 2 if (verdict == "crash" or rnd <= 2) else 1
                 uv = min(0, uv + cfg["backoff_mv"] * mult)
                 if verdict == "crash" and self.vram_oc and vram > self.base_vram:
-                    vram = max(self.base_vram, vram - 10)
+                    vram = max(self.base_vram, vram - self._vstep(10))
                 self.log(f" -> back-off to {uv} mV | {vram if self.vram_oc else 'factory'} MHz")
             if uv == 0 and (not self.vram_oc or vram == self.base_vram):
                 break
@@ -1850,7 +1861,7 @@ class SmartEngine:
             return self.vram_only()
         cfg = self.cfg
         self.log(f"Smart search ({cfg['label']}): screen {cfg['screen_s']} s per step | reserve +{cfg['uv_guard']} mV / "
-                 f"-{cfg['vram_guard']} MHz | hardening {cfg['confirm_runs']}x{cfg['confirm_s']} s"
+                 f"-{self._vstep(cfg['vram_guard'])} MHz | hardening {cfg['confirm_runs']}x{cfg['confirm_s']} s"
                  f"{' + AI soak %d s' % cfg['ai_s'] if cfg['ai_s'] else ''}")
         self.enter("clock_cap")
         if getattr(self, "boost_limit_stock", False):

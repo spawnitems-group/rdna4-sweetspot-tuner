@@ -7,6 +7,7 @@ import math
 import os
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -480,6 +481,7 @@ class RDNA4LinuxAutoTuner:
         back to back at the same temperature, so the result compares like with like."""
         self.bridge.reset()
         time.sleep(0.8)
+        self.smart_cooldown(64.0, 15)
         _, s_clk, s_pwr, s_gf = self.run_egl_validation_pass(6, mode="core_uv")
         self.bridge.apply_tuning(final_uv, final_vram)
         if self.clock_cap is not None:
@@ -487,6 +489,7 @@ class RDNA4LinuxAutoTuner:
         if int(getattr(self, "power_limit", 0) or 0) != 0:
             self.bridge.set_power_limit(int(self.power_limit))
         time.sleep(0.8)
+        self.smart_cooldown(64.0, 15)
         _, f_clk, f_pwr, f_gf = self.run_egl_validation_pass(6, mode="core_uv")
         self.log(f"    -> same-temperature comparison: factory {s_gf} GFLOPS at {s_pwr} W | tuned {f_gf} GFLOPS at {f_pwr} W")
         return (s_clk, s_pwr, s_gf), (f_clk, f_pwr, f_gf)
@@ -533,12 +536,25 @@ class RDNA4LinuxAutoTuner:
             return self.run_ai_stress(None, seconds, native=ai_pack.probe_exe(WORK_DIR))
         return ("skip", "no ROCm PyTorch and no AI test pack (./autotuner_linux.py --ai-pack-install)")
 
+    def smart_fan_boost(self, on=True):
+        """Temporary 100 % fan speed via Linux hwmon pwm1 during thermal retries (restored automatically)."""
+        res = self.bridge.set_fan_boost(bool(on))
+        return "error" not in res
+
     def smart_cooldown(self, target_c, max_wait_s):
+        """Wait until hotspot settles below target_c (requiring consecutive cool samples so a brief post-load dip
+        on a heat-soaked cooler does not immediately trigger another thermal cutoff)."""
         t0 = time.time()
+        need_cool = 3 if max_wait_s >= 25 else 2
+        cool_hits = 0
         while time.time() - t0 < max_wait_s:
             hs = (self.bridge.get_telemetry() or {}).get("hotspot_c") or 0
             if 0 < hs <= target_c:
-                return
+                cool_hits += 1
+                if cool_hits >= need_cool:
+                    return
+            else:
+                cool_hits = 0
             time.sleep(1.5)
 
     def smart_progress(self, remaining_s, stage):
@@ -686,8 +702,10 @@ class RDNA4LinuxAutoTuner:
         in_chopper_phase = threading.Event()
         thermal_abort = threading.Event()
         hot_hits = [0]
+        hard_hits = [0]
 
         def _async_telemetry_poller():
+            t_poll_start = time.time()
             while not stop_tele.is_set():
                 t_data = self.bridge.get_telemetry()
                 if "error" not in t_data:
@@ -704,8 +722,12 @@ class RDNA4LinuxAutoTuner:
                             sustained_powers.append(pwr)
                             self.last_valid_pwr = int(pwr)
                     self.note_telemetry(t_data)
+                    # v3.5.27 (real Linux RX 9070 XT logs): hard cutoff at >= 100 C (2 hits ~0.44 s); 6 s fan ramp-up
+                    # grace window at 94-99 C (14 hits ~3.1 s), steady-state 8 hits (~1.8 s) so Zero-RPM curves can spin up.
+                    hard_hits[0] = hard_hits[0] + 1 if (smart_engine.HARD_HOTSPOT_C <= hs < 130) else 0
                     hot_hits[0] = hot_hits[0] + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
-                    if hot_hits[0] >= THERMAL_CONFIRM_SAMPLES:
+                    need_hits = 14 if (time.time() - t_poll_start) < smart_engine.FAN_RAMP_GRACE_S else 8
+                    if hard_hits[0] >= 2 or hot_hits[0] >= need_hits:
                         thermal_abort.set()
                 time.sleep(0.22)
 
@@ -765,7 +787,7 @@ class RDNA4LinuxAutoTuner:
 
                 sample_gbps = []
                 dispatches_per_trial = 24
-                for trial in range(6):
+                for trial in range(7):
                     glUniform1f(loc_scale, ctypes.c_float(0.1250001 + trial * 0.000001))
                     glBeginQuery(GL_TIME_ELAPSED, time_query.value)
                     for _ in range(dispatches_per_trial):
@@ -780,7 +802,7 @@ class RDNA4LinuxAutoTuner:
                     bytes_moved = dispatches_per_trial * (320.0 * 1024.0 * 1024.0)
                     sample_gbps.append((bytes_moved / sec) / 1e9)
 
-                warm_trials = sample_gbps[2:]
+                warm_trials = sample_gbps[3:]
                 warm_sorted = sorted(warm_trials)
                 warm_min = warm_sorted[0]
                 warm_max = warm_sorted[-1]
@@ -902,6 +924,12 @@ class RDNA4LinuxAutoTuner:
                     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, byte_offset, sector_bytes, ctypes.byref(test_sector))
                     for idx_lane in range(4096):
                         if abs(test_sector[idx_lane] - ref_sector[idx_lane]) > 1e-3:
+                            exp_b = struct.unpack("<I", struct.pack("<f", ref_sector[idx_lane]))[0]
+                            got_b = struct.unpack("<I", struct.pack("<f", test_sector[idx_lane]))[0]
+                            flips = bin(exp_b ^ got_b).count("1")
+                            self.log(f"[!] Deterministic ALU bit-flip detected at MB offset {byte_offset // (1024*1024)} "
+                                     f"(lane {idx_lane}: exp={ref_sector[idx_lane]:.6g} 0x{exp_b:08x}, "
+                                     f"got={test_sector[idx_lane]:.6g} 0x{got_b:08x}, {flips} bit(s) differ)!")
                             return False, 0, 0, 0.0
 
                 glDeleteQueries(1, ctypes.byref(time_query))
@@ -946,8 +974,10 @@ class RDNA4LinuxAutoTuner:
         if not self.persist:
             self.log("Persistence disabled (--no-persist): values are active until the next reboot.")
             return
-        vals = {"uv_mv": int(uv_mv), "vram_mhz": int(vram_mhz), "base_vram_mhz": int(self.state.get("base_vram_mhz", 2500)),
-                "power_pct": int(self.power_limit), "clock_cap": self.clock_cap, "heal_mv": 10, "heal_vram_mhz": 15, "heals": 0,
+        base_vram_val = int(self.state.get("base_vram_mhz", 2500))
+        heal_vram = 8 if 0 < base_vram_val < 1800 else 15
+        vals = {"uv_mv": int(uv_mv), "vram_mhz": int(vram_mhz), "base_vram_mhz": base_vram_val,
+                "power_pct": int(self.power_limit), "clock_cap": self.clock_cap, "heal_mv": 10, "heal_vram_mhz": heal_vram, "heals": 0,
                 "gpu": self.bridge.pci_slot or self.bridge.card_name or self.gpu_spec, "pci_bus": self.pci_bus, "gpu_name": gpu_name}
         vals_path = os.path.join(WORK_DIR, "sweetspot_values_linux.json")
         with open(vals_path, "w", encoding="utf-8") as f:
@@ -1017,7 +1047,7 @@ WantedBy=multi-user.target
                 f"Voltage Offset: {uv_mv} mV (undervolt, verified)\n"
                 f"VRAM Frequency: {vram_mhz} MHz (verified)\n"
                 f"Power Limit   : {self.power_limit:+d} %\n"
-                f"Max Clock     : {f'{self.cap_mhz:+d} MHz offset' if self.clock_cap is not None else '0 (driver default)'}\n"
+                f"Max Clock     : {f'{self.cap_mhz:+d} MHz offset' if (self.clock_cap is not None and self.cap_mhz) else '0 (driver default)'}\n"
                 f"Note          : negative voltage offset = undervolt, not an overclock; heat and fan noise only drop\n"
                 f"                with a lower power limit (goal efficiency). Game crash -> raise the offset by 10 mV.\n"
                 f"Telemetry     : {summary_line}\n"
@@ -1182,9 +1212,11 @@ WantedBy=multi-user.target
                 self.bridge.reset()
                 self.state["phase"] = "failed"
                 self.save_state()
+                fans_used = getattr(eng, "_harden_fans", False) or getattr(eng, "_sc_hot_retry", False)
                 self.log(" RESULT: " + ("wrong results already at FACTORY settings – nothing was tuned." if reason == "factory_unstable"
-                                       else (f"TOO HOT TO VERIFY – hotspot reached {smart_engine.MAX_HOTSPOT_C:.0f} °C even with full fans "
-                                             "(cooling limit, not an instability; improve airflow or choose Quiet & cool)."
+                                       else (f"TOO HOT TO VERIFY – hotspot reached {smart_engine.MAX_HOTSPOT_C:.0f} °C"
+                                             + (" even with full fans" if fans_used else "")
+                                             + " (cooling limit, not an instability; improve airflow or choose Quiet & cool)."
                                              if reason == "too_hot" else "NOT STABLE – no undervolt survived the hardening."))
                          + " Factory values are active; nothing is persisted. Previous values (if any): RDNA4_Linux_SweetSpot_Summary.txt.")
                 return False
@@ -1387,8 +1419,10 @@ WantedBy=multi-user.target
         self.install_systemd_persistence(final_uv, final_vram, summary)
         self.log("=" * 72)
         self.log(f" SUCCESS! Applied {final_uv} mV | {final_vram} MHz | {summary}")
-        if self.clock_cap is not None:
+        if self.clock_cap is not None and self.cap_mhz:
             self.log(f" Max clock   : {self.cap_mhz:+d} MHz offset (" + ("more clock for Max FPS" if self.cap_mhz > 0 else "goal optimizer / light-load spike protection") + ")")
+        else:
+            self.log(" Max clock   : driver default (no boost-clock offset)")
         if self.pl_result:
             r = self.pl_result
             self.log(f" Power limit : {r['pct']:+d} % (auto, {self.goal_mode}) - "

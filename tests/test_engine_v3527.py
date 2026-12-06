@@ -11,6 +11,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import autotuner
+import autotuner_linux
+import linux_sysfs_bridge
 import preflight
 import smart_engine
 
@@ -134,6 +136,122 @@ class TestEngineV3527(unittest.TestCase):
     def test_preflight_lists_competing_tuning_tools(self):
         for tool in ("radeontuner", "moreclocktool", "corectrl", "lact", "capframex"):
             self.assertIn(tool, preflight.KNOWN)
+
+    def test_rt_bvh_shader_uses_race_free_ping_pong(self):
+        """GitLab issue #1: GLSL_RT_BVH_SHADER must use separate readonly SrcBuf + writeonly DstBuf (no in-place data[idx] write)."""
+        src = autotuner.GLSL_RT_BVH_SHADER.decode("ascii")
+        code_lines = "\n".join(ln for ln in src.splitlines() if not ln.strip().startswith("//"))
+        self.assertIn("binding = 0) readonly buffer SrcBuf", code_lines)
+        self.assertIn("binding = 1) writeonly buffer DstBuf", code_lines)
+        self.assertIn("dst_data[idx] = vec4(acc, data[idx].w);", code_lines)
+        self.assertNotIn("data[idx] =", code_lines.replace("dst_data[idx] =", ""))
+
+    def test_linux_real_clock_vram_scaling(self):
+        """Real Linux RX 9070 XT logs: base_vram=1259 MHz (half of Windows 2518 MHz) must scale steps/reserves by 0.5x."""
+        with tempfile.TemporaryDirectory() as td:
+            p = _MockPlatform()
+            e_win = smart_engine.SmartEngine(p, td, "rock_solid", base_vram=2518, vram_max_offset=300, gpu_name="RX 9070 XT")
+            self.assertEqual(e_win._vram_scale, 1.0)
+            self.assertEqual(e_win._vstep(25), 25)
+            self.assertEqual(e_win._vstep(50), 50)
+
+            e_lin = smart_engine.SmartEngine(p, td, "rock_solid", base_vram=1259, vram_max_offset=241, gpu_name="RX 9070 XT")
+            self.assertEqual(e_lin._vram_scale, 0.5)
+            self.assertEqual(e_lin._vstep(25), 12)
+            self.assertEqual(e_lin._vstep(50), 25)
+            self.assertEqual(e_lin._vstep(15), 8)
+            e_lin.preheat = lambda *_a, **_kw: {"verdict": "pass"}
+            e_lin.vram_hot_soak = lambda _c, v: v
+
+            def fake_run(test, seconds, extra=None, label=None, hot=True):
+                # Edge at 1365 MHz real (like real CachyOS log); fail at >= 1367
+                if e_lin.vram >= 1367:
+                    return {"verdict": "fail", "errors": 5, "parts": {"vram": 5}}
+                return {"verdict": "pass", "vram_gbps": 633.0 + (e_lin.vram - 1259) * 0.6, "vram_gb": 12.0}
+
+            e_lin.run = fake_run
+            final = e_lin.search_vram(core_override=0)
+            # Edge ~1365 minus 25 MHz scaled Stable reserve (NOT 50 MHz!) -> ~1340 MHz
+            self.assertGreaterEqual(final, 1335)
+            self.assertLessEqual(final, 1345)
+
+    def test_linux_sysfs_fan_boost_save_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            hwmon = os.path.join(td, "hwmon0")
+            os.makedirs(hwmon)
+            en_p = os.path.join(hwmon, "pwm1_enable")
+            pwm_p = os.path.join(hwmon, "pwm1")
+            with open(en_p, "w") as f:
+                f.write("2\n")
+            with open(pwm_p, "w") as f:
+                f.write("90\n")
+            b = linux_sysfs_bridge.RDNA4LinuxSysfsBridge.__new__(linux_sysfs_bridge.RDNA4LinuxSysfsBridge)
+            b.device = td
+            b.hwmon = hwmon
+            b.gpu_spec = None
+            b._fan_saved = None
+            b._check = lambda need_root=False: None
+            self.assertEqual(b.set_fan_boost(True).get("status"), "ok")
+            with open(en_p) as f:
+                self.assertEqual(f.read().strip(), "1")
+            with open(pwm_p) as f:
+                self.assertEqual(f.read().strip(), "255")
+            self.assertEqual(b.set_fan_boost(False).get("status"), "ok")
+            with open(en_p) as f:
+                self.assertEqual(f.read().strip(), "2")
+
+    def test_linux_sysfs_set_vram_retries_on_silent_drop(self):
+        with tempfile.TemporaryDirectory() as td:
+            od_p = os.path.join(td, "pp_od_clk_voltage")
+            od_tpl = "OD_MCLK:\n0: 97Mhz\n1: {cur}Mhz\nOD_RANGE:\nMCLK: 97Mhz 1500Mhz\n"
+            with open(od_p, "w") as f:
+                f.write(od_tpl.format(cur=1259))
+            b = linux_sysfs_bridge.RDNA4LinuxSysfsBridge.__new__(linux_sysfs_bridge.RDNA4LinuxSysfsBridge)
+            b.device = td
+            b.hwmon = None
+            b.gpu_spec = None
+            b._fan_saved = None
+            b._check = lambda need_root=False: None
+            writes = {"n": 0}
+
+            def fake_write_od(cmds):
+                writes["n"] += 1
+                # First write silently dropped by amdgpu after reset; second write takes effect
+                cur = 1259 if writes["n"] == 1 else 1324
+                with open(od_p, "w") as f:
+                    f.write(od_tpl.format(cur=cur))
+                return {"status": "ok"}
+
+            b._write_od = fake_write_od
+            old_sleep = linux_sysfs_bridge.time.sleep
+            linux_sysfs_bridge.time.sleep = lambda _s: None
+            try:
+                res = b.set_vram(1324)
+            finally:
+                linux_sysfs_bridge.time.sleep = old_sleep
+            self.assertEqual(res.get("status"), "ok")
+            self.assertEqual(writes["n"], 2)
+
+    def test_cooldown_requires_consecutive_cool_samples(self):
+        t = autotuner_linux.RDNA4LinuxAutoTuner.__new__(autotuner_linux.RDNA4LinuxAutoTuner)
+        temps = iter([60, 72, 60, 58, 57])
+        seen = []
+
+        class _B:
+            def get_telemetry(self):
+                val = next(temps, 55)
+                seen.append(val)
+                return {"hotspot_c": val}
+
+        t.bridge = _B()
+        old_sleep = autotuner_linux.time.sleep
+        autotuner_linux.time.sleep = lambda _s: None
+        try:
+            t.smart_cooldown(65.0, 60)
+        finally:
+            autotuner_linux.time.sleep = old_sleep
+        # Must NOT return after the first 60 (followed by spike to 72); needs 3 consecutive <= 65 samples
+        self.assertEqual(seen, [60, 72, 60, 58, 57])
 
 
 if __name__ == "__main__":

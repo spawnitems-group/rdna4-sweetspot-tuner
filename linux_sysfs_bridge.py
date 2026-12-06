@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import time
 
 
 def _pci_slot_and_bus(device_path):
@@ -166,6 +167,7 @@ class RDNA4LinuxSysfsBridge:
         self.hwmon = get_hwmon_path(self.device) if self.device else None
         self.pci_slot, self.pci_bus = _pci_slot_and_bus(self.device) if self.device else ("", -1)
         self.card_name = os.path.basename(os.path.dirname(self.device)) if self.device else ""
+        self._fan_saved = None
 
     def _check(self, need_root=False):
         if not self.device:
@@ -216,10 +218,64 @@ class RDNA4LinuxSysfsBridge:
         return self._write_od([f"vo {int(uv_mv)}"])
 
     def set_vram(self, vram_mhz):
+        target = int(vram_mhz)
         r = get_od_ranges(self.device) if self.device else {}
-        if r and vram_mhz > r["vram_max"]:
+        if r and target > r["vram_max"]:
             return {"error": f"VRAM clock exceeds driver maximum ({r['vram_max']} MHz)"}
-        return self._write_od([f"m 1 {int(vram_mhz)}"])
+        res = self._write_od([f"m 1 {target}"])
+        if "error" in res:
+            return res
+        # v3.5.27 (real Linux RX 9070 XT log): right after a Vulkan device-lost / amdgpu reset, pp_od_clk_voltage
+        # can accept a write without applying it (leaving MCLK at stock for the whole soak). Read back mclk_cur
+        # and retry once after a brief settle if it did not stick.
+        cur = get_od_ranges(self.device).get("mclk_cur")
+        if cur is not None and int(cur) != target:
+            time.sleep(0.6)
+            res = self._write_od([f"m 1 {target}"])
+            if "error" in res:
+                return res
+            cur2 = get_od_ranges(self.device).get("mclk_cur")
+            if cur2 is not None and int(cur2) != target:
+                return {"error": f"VRAM clock {target} MHz did not take effect (driver kept {cur2} MHz)"}
+        return res
+
+    def set_fan_boost(self, enable=True):
+        """Temporarily set GPU fans to 100 % via hwmon pwm1_enable/pwm1 (v3.5.27), saving and restoring the original mode."""
+        err = self._check(need_root=True)
+        if err:
+            return err
+        if not self.hwmon:
+            return {"error": "No hwmon interface found"}
+        en_path = os.path.join(self.hwmon, "pwm1_enable")
+        pwm_path = os.path.join(self.hwmon, "pwm1")
+        if not (os.path.isfile(en_path) and os.path.isfile(pwm_path)):
+            return {"error": "hwmon pwm1 fan control not available"}
+        try:
+            if enable:
+                if self._fan_saved is None:
+                    with open(en_path, "r") as f:
+                        old_en = f.read().strip()
+                    with open(pwm_path, "r") as f:
+                        old_pwm = f.read().strip()
+                    self._fan_saved = (old_en, old_pwm)
+                pwm_max = read_int(os.path.join(self.hwmon, "pwm1_max")) or 255
+                with open(en_path, "w") as f:
+                    f.write("1\n")
+                with open(pwm_path, "w") as f:
+                    f.write(f"{pwm_max}\n")
+                return {"status": "ok", "fan_boost": True}
+            if self._fan_saved is None:
+                return {"status": "ok", "fan_boost": False}
+            old_en, old_pwm = self._fan_saved
+            self._fan_saved = None
+            with open(en_path, "w") as f:
+                f.write(f"{old_en}\n")
+            if old_en == "1" and old_pwm:
+                with open(pwm_path, "w") as f:
+                    f.write(f"{old_pwm}\n")
+            return {"status": "ok", "fan_boost": False}
+        except Exception as e:
+            return {"error": f"Failed to control hwmon fan speed ({e})"}
 
     def clock_cap_info(self):
         """Boost-clock cap support. RDNA 4 kernels expose an SCLK offset ("OD_SCLK_OFFSET", written as "s <offset>"),

@@ -5,6 +5,7 @@ import math
 import os
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -354,8 +355,14 @@ void main() {
 
 GLSL_RT_BVH_SHADER = b"""#version 430
 layout(local_size_x = 256) in;
-layout(std430, binding = 0) buffer DataBuf {
+// v3.5.27 race fix (GitLab issue #1, Kad-ffs): ping-pong between separate readonly SrcBuf and writeonly DstBuf.
+// In-place data[idx] = vec4(...) had a cross-workgroup data race against neighbour reads data[fetch_idx],
+// causing false "Deterministic ALU bit-flip" failures on healthy GPUs at stock settings.
+layout(std430, binding = 0) readonly buffer SrcBuf {
     vec4 data[];
+};
+layout(std430, binding = 1) writeonly buffer DstBuf {
+    vec4 dst_data[];
 };
 uniform int u_bounces;
 uniform uint u_seed;
@@ -389,9 +396,7 @@ void main() {
         // 16 procedural spheres + divergent memory fetch to mimic BVH/RT cache thrashing
         for (int s = 0; s < 16; ++s) {
             uint fetch_idx = (idx + uint(s * 997 + b * 31)) & 16777215u;
-            // race fix: neighbours rewrite .xyz in this dispatch; .w is never written here -> read only .w
-            float sw = data[fetch_idx].w;
-            vec4 sph = vec4(sw, sw * 1.37f, sw * 1.71f, sw);
+            vec4 sph = data[fetch_idx];
             vec3 center = vec3(sin(float(s) + sph.x) * 2.2f, cos(float(s) * 1.3f + sph.y) * 2.2f, float(s) * 0.45f);
             float rad = 0.45f + 0.15f * fract(sph.z);
             vec3 oc = ro - center;
@@ -417,7 +422,7 @@ void main() {
         throughput *= vec3(0.78f, 0.82f, 0.88f);
         acc += throughput * 0.05f;
     }
-    data[idx] = vec4(acc, data[idx].w);
+    dst_data[idx] = vec4(acc, data[idx].w);
 }
 """
 
@@ -897,8 +902,10 @@ class RDNA4AutoTuner:
         in_chopper_phase = threading.Event()
         thermal_abort = threading.Event()
         hot_hits = [0]
+        hard_hits = [0]
 
         def _async_telemetry_poller():
+            t_poll_start = time.time()
             while not stop_tele.is_set():
                 t_data = self.call_bridge(["--status"], quiet=True)
                 if "error" not in t_data:
@@ -916,9 +923,12 @@ class RDNA4AutoTuner:
                             sustained_powers.append(pwr)
                             self.last_valid_pwr = int(pwr)
                     self.note_telemetry(t_data)
-                    # Debounce: some driver versions report one bogus hotspot sample (e.g. 49 C -> >94 C for a single poll).
+                    # v3.5.27: hard cutoff at >= 100 C (2 hits ~0.44 s); 6 s fan ramp-up grace window at 94-99 C
+                    # (14 hits ~3.1 s), steady-state 8 hits (~1.8 s) so Zero-RPM curves can spin up without false aborts.
+                    hard_hits[0] = hard_hits[0] + 1 if (smart_engine.HARD_HOTSPOT_C <= hs < 130) else 0
                     hot_hits[0] = hot_hits[0] + 1 if (MAX_HOTSPOT_TEMP_C <= hs < 130) else 0
-                    if hot_hits[0] >= THERMAL_CONFIRM_SAMPLES:
+                    need_hits = 14 if (time.time() - t_poll_start) < smart_engine.FAN_RAMP_GRACE_S else 8
+                    if hard_hits[0] >= 2 or hot_hits[0] >= need_hits:
                         thermal_abort.set()
                     self.emit_telemetry(
                         gfx_mhz=clk if clk > 1000 else self.last_valid_clk,
@@ -1053,6 +1063,7 @@ class RDNA4AutoTuner:
                 sustained_gpu_ns = 0
                 chopper_idx = 0
                 chopper_sleeps = [0.003, 0.007, 0.014, 0.004]
+                result_idx = 0
 
                 while time.time() - start < duration_sec:
                     if self.stop_event.is_set():
@@ -1105,8 +1116,12 @@ class RDNA4AutoTuner:
                         gl["glUniform1ui"](gl["glGetUniformLocation"](rt_prog, b"u_seed"), ctypes.c_uint(int(elapsed_so_far * 1000) & 0xFFFFFFFF))
                         gl["glBeginQuery"](GL_TIME_ELAPSED, time_query.value)
                         for _ in range(3):
+                            # Ping-pong: read from bufs[result_idx] (binding 0), write to bufs[1 - result_idx] (binding 1)
+                            gl["glBindBufferBase"](GL_SHADER_STORAGE_BUFFER, 0, bufs[result_idx])
+                            gl["glBindBufferBase"](GL_SHADER_STORAGE_BUFFER, 1, bufs[1 - result_idx])
                             gl["glDispatchCompute"](full_workgroups, 1, 1)
                             gl["glMemoryBarrier"](GL_ALL_BARRIER_BITS)
+                            result_idx = 1 - result_idx
                         gl["glEndQuery"](GL_TIME_ELAPSED)
                         opengl32.glFinish()
                         sustained_dispatches += 3
@@ -1170,7 +1185,7 @@ class RDNA4AutoTuner:
                 poller_thread.join(timeout=1.0)
 
                 ref_sector = (ctypes.c_float * 4096)()
-                gl["glBindBuffer"](GL_SHADER_STORAGE_BUFFER, bufs[0])
+                gl["glBindBuffer"](GL_SHADER_STORAGE_BUFFER, bufs[result_idx])
                 gl["glGetBufferSubData"](GL_SHADER_STORAGE_BUFFER, 0, ctypes.sizeof(ref_sector), ctypes.byref(ref_sector))
                 for val in ref_sector:
                     if math.isnan(val) or math.isinf(val):
@@ -1183,7 +1198,12 @@ class RDNA4AutoTuner:
                     gl["glGetBufferSubData"](GL_SHADER_STORAGE_BUFFER, byte_offset, sector_bytes, ctypes.byref(test_sector))
                     for idx_lane in range(4096):
                         if abs(test_sector[idx_lane] - ref_sector[idx_lane]) > 1e-3:
-                            self.log(f"[!] Deterministic ALU bit-flip detected at MB offset {byte_offset // (1024*1024)}!")
+                            exp_b = struct.unpack("<I", struct.pack("<f", ref_sector[idx_lane]))[0]
+                            got_b = struct.unpack("<I", struct.pack("<f", test_sector[idx_lane]))[0]
+                            flips = bin(exp_b ^ got_b).count("1")
+                            self.log(f"[!] Deterministic ALU bit-flip detected at MB offset {byte_offset // (1024*1024)} "
+                                     f"(lane {idx_lane}: exp={ref_sector[idx_lane]:.6g} 0x{exp_b:08x}, "
+                                     f"got={test_sector[idx_lane]:.6g} 0x{got_b:08x}, {flips} bit(s) differ)!")
                             return False, 0, 0, 0.0
 
                 gl["glDeleteQueries"](1, ctypes.byref(time_query))
@@ -1390,13 +1410,20 @@ class RDNA4AutoTuner:
 
 
     def cooldown_gate(self, target_c=60.0, max_wait_sec=18):
-        """Wait briefly until hotspot cools near baseline for fairer A/B measurements."""
+        """Wait until hotspot cools near baseline (requiring consecutive cool samples so a brief post-load drop
+        on a heat-soaked cooler does not immediately trigger another thermal cutoff)."""
         t0 = time.time()
+        need_cool = 3 if max_wait_sec >= 25 else 2
+        cool_hits = 0
         while time.time() - t0 < max_wait_sec:
             tele = self.call_bridge(["--status"], quiet=True)
             hs = tele.get("hotspot_c", 0)
             if 0 < hs <= target_c:
-                return
+                cool_hits += 1
+                if cool_hits >= need_cool:
+                    return
+            else:
+                cool_hits = 0
             time.sleep(1.5)
 
     def ab_compute(self, final_uv, final_vram):
