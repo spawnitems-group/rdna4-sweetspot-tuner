@@ -17,10 +17,6 @@ if not defined VSDIR (
   echo MSVC not found - keeping the existing rdna4_adlx_bridge.exe and rdna4_stress.exe.
   goto exe
 )
-if not exist "ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp" (
-  echo ADLX SDK not found in .\ADLX - keeping the existing rdna4_adlx_bridge.exe.
-  goto exe
-)
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
 
 :compile_bridge

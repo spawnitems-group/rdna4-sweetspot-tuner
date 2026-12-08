@@ -36,3 +36,10 @@ _internal/
 version_info.txt
 sign_config.bat
 *.pfx
+
+# v3.5.30: internal notes / local paths never go into the public repository
+sweet_spot_tuner_llm_kontextdatei.md
+*_llm_kontextdatei*.md
+ai_python.txt
+ui_settings.json
+*.tmp

@@ -3,12 +3,14 @@
 The one kernel that computed wrong under undervolt in the 2026-11-22 diagnosis is PyTorch's small FP16 matrix multiply,
 which runs on AMD's hipBLASLt library. This module downloads exactly the parts of AMD's official ROCm wheels that this
 test needs (HIP runtime, hipBLASLt, the FP16 / FP8 / INT8 kernels for the user's GPU) from AMD's own package server into the tuner's
-"ai_pack" folder. Only the needed files are fetched (HTTP range requests into the wheel archives, ~85 MB instead of
-~1.3 GB); every file is CRC-checked by zipfile. Nothing is installed system-wide; "Remove" deletes the folder.
+"ai_pack" folder. Only the needed files are fetched (HTTP range requests into the wheel archives, ~90 MB instead of
+~1.3 GB); every file is checked against the SHA-256 in the wheel's RECORD (v3.5.30) and re-checked before each use. Nothing is installed system-wide; "Remove" deletes the folder.
 rdna4_aiprobe(.exe) then runs the test natively. Standard library only.
 
 CLI (for testing):  python ai_pack.py --install [--gpu "AMD Radeon RX 9070 XT"] | --status | --remove
 """
+import base64
+import hashlib
 import io
 import json
 import os
@@ -22,7 +24,7 @@ import zipfile
 
 ROCM_VERSION = "10.2.0"                                       # pinned: the same build every user gets (reproducible)
 INDEX = "https://stable.repo.amd.com/rocm/whl-next/"          # AMD's official ROCm wheel index (TheRock)
-PACK_FORMAT = 3                                               # 2: + origami.dll; 3 (v3.5.16): + FP8 / INT8 kernels
+PACK_FORMAT = 4                                               # 2: + origami.dll; 3 (v3.5.16): + FP8 / INT8 kernels; 4 (v3.5.30): + SHA-256 list
 USER_AGENT = "RDNA4-SweetSpot-Tuner (AI test pack)"
 
 # GPU name -> LLVM target. RDNA 4 is the tuned family; RDNA 3 works with the same pack format (experimental).
@@ -59,12 +61,39 @@ def status(work_dir):
     return st
 
 
+def _sha256_b64(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return base64.urlsafe_b64encode(h.digest()).rstrip(b"=").decode()
+
+
+def verify(work_dir):
+    """v3.5.30: every file of the pack still has the SHA-256 that AMD's wheel RECORD listed at install time.
+    Catches damaged or swapped libraries before rdna4_aiprobe loads them. Packs from before v3.5.30 have no hashes."""
+    d = pack_dir(work_dir)
+    try:
+        with open(os.path.join(d, "pack.json"), encoding="utf-8") as f:
+            sums = json.load(f).get("sha256") or {}
+    except Exception:
+        return False
+    if not sums:
+        return False
+    try:
+        return all(_sha256_b64(os.path.join(d, *n.split("/"))) == h for n, h in sums.items())
+    except OSError:
+        return False
+
+
 def ready(work_dir, gpu_name=None):
     st = status(work_dir)
     if not (st["installed"] and st["probe"]):
         return False
     want = arch_for_gpu(gpu_name) if gpu_name else None
-    return want is None or want == st["arch"]
+    if not (want is None or want == st["arch"]):
+        return False
+    return verify(work_dir)
 
 
 # ---------------------------------------------------------------- download only what is needed from a remote zip
@@ -171,6 +200,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
             progress(max(0.0, min(1.0, frac)), text)
 
     plan = []
+    record, sums = {}, {}
     try:
         for i, (pkg, pick) in enumerate(_selection(arch, windows)):
             if stop and stop():
@@ -181,6 +211,13 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
             members = [m for m in z.infolist() if not m.is_dir() and pick(m.filename)]
             if not members:
                 raise RuntimeError(f"{pkg}: none of the needed files found")
+            rec = [n for n in z.namelist() if n.endswith(".dist-info/RECORD")]
+            if not rec:
+                raise RuntimeError(f"{pkg}: the wheel has no RECORD file (cannot verify the download)")
+            for line in z.read(rec[0]).decode("utf-8", "replace").splitlines():
+                parts = line.rsplit(",", 2)
+                if len(parts) == 3 and parts[1].startswith("sha256="):
+                    record[parts[0]] = parts[1][7:]
             plan.append((pkg, url, z, members))
         total = sum(m.compress_size for _, _, _, ms in plan for m in ms) or 1
         log(f"AI test pack: {sum(len(ms) for *_, ms in plan)} files, {total / 1e6:.0f} MB download from {INDEX} (ROCm {ROCM_VERSION}, {arch})")
@@ -193,6 +230,11 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with z.open(m) as src, open(dest, "wb") as out:      # zipfile checks the CRC of every file
                     shutil.copyfileobj(src, out, 1 << 20)
+                want = record.get(m.filename)
+                got = _sha256_b64(dest)
+                if want is None or got != want:          # v3.5.30: SHA-256 against the wheel's RECORD, not only CRC
+                    raise RuntimeError(f"{m.filename}: SHA-256 does not match AMD's wheel RECORD")
+                sums[m.filename] = got
                 files.append(m.filename)
                 done += m.compress_size
                 say(0.10 + 0.88 * done / total, f"Downloading the AI test pack from AMD … {done / 1e6:.0f} / {total / 1e6:.0f} MB")
@@ -201,7 +243,7 @@ def install(work_dir, gpu_name, progress=None, log=print, stop=None):
         mb = round(sum(os.path.getsize(os.path.join(tmp, *f.split("/"))) for f in files) / 1e6)
         with open(os.path.join(tmp, "pack.json"), "w", encoding="utf-8") as f:
             json.dump({"format": PACK_FORMAT, "rocm": ROCM_VERSION, "arch": arch, "gpu": gpu_name, "source": INDEX,
-                       "created": time.strftime("%Y-%m-%d %H:%M"), "mb": mb, "files": files}, f, indent=1)
+                       "created": time.strftime("%Y-%m-%d %H:%M"), "mb": mb, "files": files, "sha256": sums}, f, indent=1)
         with open(os.path.join(tmp, "README.txt"), "w", encoding="utf-8") as f:
             f.write("AI test pack of the RDNA 4 Sweet-Spot Tuner.\n"
                     f"Parts of AMD's official ROCm {ROCM_VERSION} wheels (HIP runtime, hipBLASLt and its FP16 kernels for {arch}),\n"

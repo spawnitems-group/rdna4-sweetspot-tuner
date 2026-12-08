@@ -1,6 +1,7 @@
 """RDNA 4 Sweet-Spot Tuner – desktop UI (tkinter only, no extra dependencies)."""
 import ctypes
 import json
+import re
 import time
 import os
 import subprocess
@@ -12,7 +13,7 @@ import urllib.parse
 import webbrowser
 from tkinter import messagebox
 
-from autotuner import (BRIDGE_EXE, LOG_FILE, WORK_DIR, RDNA4AutoTuner,
+from autotuner import (BRIDGE_EXE, LOG_FILE, WORK_DIR, SECURE_DIR, atomic_write_json, RDNA4AutoTuner,
                        detect_radeon_gpu_name, is_admin, list_radeon_gpus, pick_default_gpu)
 import ai_pack
 import i18n
@@ -23,7 +24,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.29"
+APP_VERSION = "v3.5.30"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -836,8 +837,10 @@ class SweetSpotApp:
         head.pack(fill="x", padx=22, pady=(16, 10))
         SpawnItemsLogo(head, size=26, bg=CANVAS).pack(side="left", padx=(0, 8))
         tk.Label(head, text=APP_NAME, font=("Bahnschrift SemiBold Condensed", 20, "bold"), fg=TEXT, bg=CANVAS).pack(side="left")
-        tk.Label(head, text=f" {APP_VERSION} · RX 9070 XT ", font=("Cascadia Mono", 8, "bold"),
-                 fg=ACCENT_INK, bg=ACCENT_SOFT, pady=2, padx=4).pack(side="left", padx=(8, 0), pady=(3, 0))
+        # v3.5.30: the pill names the card that is actually selected (was always "RX 9070 XT")
+        self.gpu_pill = tk.Label(head, text=f" {APP_VERSION} · {self._short_gpu_name()} ", font=("Cascadia Mono", 8, "bold"),
+                                 fg=ACCENT_INK, bg=ACCENT_SOFT, pady=2, padx=4)
+        self.gpu_pill.pack(side="left", padx=(8, 0), pady=(3, 0))
         sb = tk.Frame(head, bg=CANVAS)
         sb.pack(side="right")
         self.theme_btn = tip(RoundButton(head, text="☀" if CURRENT_THEME == "dark" else "☾", command=self.toggle_theme,
@@ -1185,7 +1188,16 @@ class SweetSpotApp:
             return f"{name} (Bus {g['pci_bus']})"
         return name
 
+    def _short_gpu_name(self):
+        """'AMD Radeon RX 9060 XT' -> 'RX 9060 XT' for the header pill; 'RDNA 4' while nothing is detected."""
+        g = getattr(self, "selected_gpu", None)            # no hardware query here: build() must stay instant
+        name = g.get("name", "") if isinstance(g, dict) else ""
+        m = re.search(r"RX\s*\d{4}(\s*(XTX|XT|GRE))?", name, re.I)
+        return re.sub(r"\s+", " ", m.group(0)).strip().upper() if m else "RDNA 4"
+
     def _update_gpu_controls(self):
+        if hasattr(self, "gpu_pill"):
+            self.gpu_pill.config(text=f" {APP_VERSION} · {self._short_gpu_name()} ")
         disc = [g for g in self.gpus if g.get("type") == "discrete"]
         igpus = [g for g in self.gpus if g.get("type") == "integrated"]
         if hasattr(self, "gpu_btn"):
@@ -1733,8 +1745,7 @@ class SweetSpotApp:
                     with open(vp, "r", encoding="utf-8-sig") as f:
                         v = json.load(f)
                     v["fan"] = [1 if zero.get() else 0, spec]
-                    with open(vp, "w", encoding="utf-8") as f:
-                        json.dump(v, f, indent=2)
+                    atomic_write_json(vp, v)
             except Exception:
                 pass
             self.write_log(f"[OK] Fan curve applied: {' | '.join(f'{t}°C:{sp}%' for t, sp in new)} | Zero RPM {'on' if zero.get() else 'off'}.")
@@ -2304,15 +2315,19 @@ class SweetSpotApp:
                 cmd += ["--gpu", str(uid)]
             subprocess.run(cmd + ["--reset"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
             for task in ("RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"):
-                subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
+                subprocess.run(["schtasks", "/Delete", "/TN", task, "/F"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+            for fn in ("apply_sweetspot.ps1", "rdna4_adlx_bridge.exe"):      # v3.5.30: admin-only copy of the logon files
+                try:
+                    os.remove(os.path.join(SECURE_DIR, fn))
+                except OSError:
+                    pass
             self.set_phase(None)
             try:                                   # v3.5.11: the stored result card is no longer active
                 with open(self._state_path(), encoding="utf-8") as f:
                     st = json.load(f)
                 st.pop("result_plain", None)
                 st["phase"] = "reset"
-                with open(self._state_path(), "w", encoding="utf-8") as f:
-                    json.dump(st, f, indent=2)
+                atomic_write_json(self._state_path(), st)
             except Exception:
                 pass
             if hasattr(self, "info_card"):

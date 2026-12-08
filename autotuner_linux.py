@@ -25,6 +25,19 @@ STATE_FILE = os.path.join(WORK_DIR, "tuner_state_linux.json")
 LOG_FILE = os.path.join(WORK_DIR, "tuner_debug_linux.log")
 SUMMARY_PATH = os.path.join(WORK_DIR, "RDNA4_Linux_SweetSpot_Summary.txt")
 SYSTEMD_SERVICE_PATH = "/etc/systemd/system/rdna4-sweetspot.service"
+# v3.5.30: the root boot service only runs files from a root-owned folder. Before, it ran apply_sweetspot_linux.py
+# (and imported linux_sysfs_bridge.py) from the tuner folder, which any normal user process could edit -> root at next boot.
+PERSIST_DIR = "/var/lib/rdna4-sweetspot"
+
+
+def atomic_write_json(path, data, indent=2):
+    """Write JSON so a crash / power loss never leaves a half-written file (temp file + fsync + os.replace)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=indent)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 MAX_HOTSPOT_TEMP_C = 94.0
 VRAM_MAX_OFFSET_MHZ = 350
@@ -209,8 +222,7 @@ class RDNA4LinuxAutoTuner:
 
     def save_state(self):
         try:
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.state, f, indent=4)
+            atomic_write_json(STATE_FILE, self.state, indent=4)
         except Exception:
             pass
 
@@ -1009,17 +1021,32 @@ class RDNA4LinuxAutoTuner:
         vals = {"uv_mv": int(uv_mv), "vram_mhz": int(vram_mhz), "base_vram_mhz": base_vram_val,
                 "power_pct": int(self.power_limit), "clock_cap": self.clock_cap, "heal_mv": 10, "heal_vram_mhz": heal_vram, "heals": 0,
                 "gpu": self.bridge.pci_slot or self.bridge.card_name or self.gpu_spec, "pci_bus": self.pci_bus, "gpu_name": gpu_name}
-        vals_path = os.path.join(WORK_DIR, "sweetspot_values_linux.json")
-        with open(vals_path, "w", encoding="utf-8") as f:
-            json.dump(vals, f, indent=2)
-        apply_py = os.path.join(WORK_DIR, "apply_sweetspot_linux.py")
+        try:
+            os.makedirs(PERSIST_DIR, mode=0o755, exist_ok=True)
+            os.chown(PERSIST_DIR, 0, 0)
+            os.chmod(PERSIST_DIR, 0o755)
+            import shutil
+            shutil.copyfile(os.path.join(WORK_DIR, "linux_sysfs_bridge.py"), os.path.join(PERSIST_DIR, "linux_sysfs_bridge.py"))
+            os.chmod(os.path.join(PERSIST_DIR, "linux_sysfs_bridge.py"), 0o644)
+        except Exception as e:
+            self.log(f"[!] Could not prepare {PERSIST_DIR} for the boot service: {e} (run with sudo?)")
+            return
+        vals_path = os.path.join(PERSIST_DIR, "sweetspot_values_linux.json")
+        atomic_write_json(vals_path, vals)
+        apply_py = os.path.join(PERSIST_DIR, "apply_sweetspot_linux.py")
         with open(apply_py, "w", encoding="utf-8") as f:
             f.write(f'''#!/usr/bin/env python3
-"""Boot apply for the RDNA 4 Sweet-Spot Tuner (generated): canary + self-healing, then apply via linux_sysfs_bridge."""
+"""Boot apply for the RDNA 4 Sweet-Spot Tuner (generated): canary + self-healing, then apply via linux_sysfs_bridge.
+Runs as root from the root-owned folder {PERSIST_DIR} only (v3.5.30)."""
 import json, os, subprocess, sys, time
-sys.path.insert(0, {WORK_DIR!r})
+sys.path.insert(0, {PERSIST_DIR!r})
 from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
-D = {WORK_DIR!r}
+D = {PERSIST_DIR!r}
+def save(v):
+    tmp = vals_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as vf:
+        json.dump(v, vf, indent=2); vf.flush(); os.fsync(vf.fileno())
+    os.replace(tmp, vals_path)
 vals_path, canary, log = os.path.join(D, "sweetspot_values_linux.json"), os.path.join(D, "boot_canary_linux.lock"), os.path.join(D, "watchdog_linux.log")
 def note(m):
     with open(log, "a", encoding="utf-8") as lf:
@@ -1037,8 +1064,7 @@ try:
         old = f"{{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz"
         v["uv_mv"] = min(0, v["uv_mv"] + v["heal_mv"]); v["vram_mhz"] = max(v["base_vram_mhz"], v["vram_mhz"] - v["heal_vram_mhz"]); v["heals"] += 1
         note(f"amdgpu reset in the last boot -> safer values: {{old}} -> {{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz")
-        with open(vals_path, "w", encoding="utf-8") as vf:
-            json.dump(v, vf, indent=2)
+        save(v)
 except Exception as e:
     note(f"kernel log check failed: {{e}}")
 with open(canary, "w", encoding="utf-8") as cf:
@@ -1055,13 +1081,15 @@ time.sleep(15)
 os.remove(canary)
 ''')
         os.chmod(apply_py, 0o755)
+        # v3.5.30: no "After=multi-user.target" – with WantedBy=multi-user.target that is an ordering cycle and systemd
+        # dropped this service at boot. amdgpu sysfs is ready once systemd-modules-load / udev settled.
         service_content = f"""[Unit]
 Description=AMD RDNA 4 Sweet-Spot GPU profile with crash canary + self-healing ({gpu_name})
-After=multi-user.target
+After=systemd-modules-load.service systemd-udev-settle.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 "{apply_py}"
+ExecStart=/usr/bin/python3 -I "{apply_py}"
 RemainAfterExit=yes
 
 [Install]

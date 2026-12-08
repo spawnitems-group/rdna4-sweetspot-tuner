@@ -414,13 +414,12 @@ class SmartEngine:
                     proc.kill()
                     break
                 samples = stream.drain() if stream is not None else []
-                if not samples:
-                    if stream is not None:
-                        cur = stream.latest()
-                        samples = [cur] if cur else []
-                    else:
-                        s0 = self.p.smart_status() or {}
-                        samples = [s0] if s0 else []
+                # v3.5.30: an alive stream with no new sample adds nothing (no double counting of one reading); a stalled
+                # or exited stream (driver reset) falls back to a direct status read instead of re-using an old value.
+                fresh = stream is not None and (stream.fresh() if hasattr(stream, "fresh") else stream.latest() is not None)
+                if not samples and not fresh:
+                    s0 = self.p.smart_status() or {}
+                    samples = [s0] if s0 else []
                 for s in samples:
                     if s.get("power_w"):
                         tele["pwr"].append(float(s["power_w"]))

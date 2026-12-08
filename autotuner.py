@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import struct
 import subprocess
@@ -31,18 +32,33 @@ CHEATSHEET_PATH = os.path.join(WORK_DIR, "Adrenalin_Manuelle_Werte.txt")
 AI_STRESS_SCRIPT = os.path.join(WORK_DIR, "ai_stress.py")
 AI_STRESS_RESULT = os.path.join(WORK_DIR, "ai_stress_result.json")
 TELEMETRY_CSV = os.path.join(WORK_DIR, "telemetry_log.csv")
+# v3.5.30: the logon task runs with highest rights, so the script and the bridge it starts live in a folder only
+# administrators can change (Program Files). Before, both ran from the tuner folder (often Downloads), which every
+# normal process can edit -> admin rights at the next sign-in. The data (values, log, canary) stays in the tuner folder.
+SECURE_DIR = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "SpawnItems", "RDNA4 SweetSpot Tuner")
+
+
+def atomic_write_json(path, data, indent=2):
+    """Write JSON so a crash / power loss never leaves a half-written file (temp file + fsync + os.replace)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=indent)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 THERMAL_CONFIRM_SAMPLES = 4    # a single bogus sensor sample must not abort the run
 # Python mit ROCm-PyTorch für den KI-Stresstest (überschreibbar per Umgebungsvariable RDNA4_AI_PYTHON)
 def _ai_python_candidates():
     r"""ROCm-PyTorch Python for the optional AI soak. v3.5.6 only looked at <parent of the program folder>\06_ComfyUI_Studio
     \venv_rocm – started from another folder (e.g. Portable_Release) the soak silently disappeared. Now: env variable,
-    then every parent folder (up to 4 levels) and ***REMOVED***, the venv the AI Studio currently uses first."""
+    then every parent folder (up to 4 levels), the venv the AI Studio currently uses first."""
     out = [os.environ.get("RDNA4_AI_PYTHON", "")]
     roots, d = [], WORK_DIR
     for _ in range(5):
         roots.append(d)
         d = os.path.dirname(d)
-    roots.append("E:\\AI")
     for r in roots:
         comfy = os.path.join(r, "06_ComfyUI_Studio")
         if not os.path.isdir(comfy):
@@ -517,8 +533,7 @@ class RDNA4AutoTuner:
 
     def save_state(self):
         try:
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.state, f, indent=4)
+            atomic_write_json(STATE_FILE, self.state, indent=4)
         except Exception:
             pass
 
@@ -921,13 +936,11 @@ class RDNA4AutoTuner:
             try:
                 while not stop_tele.is_set():
                     samples = stream.drain() if stream is not None else []
-                    if not samples:
-                        if stream is not None:
-                            cur = stream.latest()
-                            samples = [cur] if cur else []
-                        else:
-                            t0 = self.call_bridge(["--status"], quiet=True)
-                            samples = [t0] if ("error" not in t0) else []
+                    # v3.5.30: no new sample -> nothing to count while the stream is alive; a stalled or dead stream
+                    # falls back to a direct --status read instead of re-using the last (possibly old) value.
+                    if not samples and not (stream is not None and stream.fresh()):
+                        t0 = self.call_bridge(["--status"], quiet=True)
+                        samples = [t0] if ("error" not in t0) else []
                     for t_data in samples:
                         if "error" in t_data:
                             continue
@@ -1380,13 +1393,9 @@ class RDNA4AutoTuner:
                     return "aborted", "Aborted by user"
                 time.sleep(poll_sleep)
                 samples = stream.drain() if stream is not None else []
-                if not samples:
-                    if stream is not None:
-                        cur = stream.latest()
-                        samples = [cur] if cur else []
-                    else:
-                        t_s = self.call_bridge(["--status"], quiet=True)
-                        samples = [t_s] if ("error" not in t_s) else []
+                if not samples and not (stream is not None and stream.fresh()):     # v3.5.30: stale stream -> direct read
+                    t_s = self.call_bridge(["--status"], quiet=True)
+                    samples = [t_s] if ("error" not in t_s) else []
                 for tele in samples:
                     if "error" in tele:
                         continue
@@ -1873,12 +1882,22 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             "last_apply": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         vals_path = os.path.join(WORK_DIR, "sweetspot_values.json")
-        with open(vals_path, "w", encoding="utf-8") as f:
-            json.dump(values, f, indent=2)
-        ps1 = os.path.join(WORK_DIR, "apply_sweetspot.ps1")
+        atomic_write_json(vals_path, values)
+        try:
+            os.makedirs(SECURE_DIR, exist_ok=True)
+            shutil.copy2(BRIDGE_EXE, os.path.join(SECURE_DIR, "rdna4_adlx_bridge.exe"))
+        except Exception as e:
+            self.log(f"[!] Logon task not installed: could not copy the bridge to {SECURE_DIR}: {e}")
+            return
+        ps1 = os.path.join(SECURE_DIR, "apply_sweetspot.ps1")
+        try:                                   # old v3.5.29 script in the tuner folder: no longer used
+            os.remove(os.path.join(WORK_DIR, "apply_sweetspot.ps1"))
+        except OSError:
+            pass
         script = r"""# RDNA 4 Sweet-Spot Tuner – logon apply with crash canary + self-healing (generated, safe to read)
+# v3.5.30: this script and the bridge run from an admin-only folder; only the data lives in the tuner folder.
 $dir = '__DIR__'
-$bridge = Join-Path $dir 'rdna4_adlx_bridge.exe'
+$bridge = Join-Path '__SECURE__' 'rdna4_adlx_bridge.exe'
 $valsFile = Join-Path $dir 'sweetspot_values.json'
 $canary = Join-Path $dir 'boot_canary.lock'
 $log = Join-Path $dir 'watchdog.log'
@@ -1935,7 +1954,9 @@ if ($v.vram_oc) { & $bridge @gpuArgs --set-vram $v.vram_mhz $v.fast_timing | Out
 if ($null -ne $v.clock_cap) { & $bridge @gpuArgs --set-clock $v.clock_cap | Out-Null }
 if ($null -ne $v.fan) { & $bridge @gpuArgs --set-fan $v.fan[0] $v.fan[1] | Out-Null }
 $v.last_apply = (Get-Date).ToString('o')
-$v | ConvertTo-Json | Set-Content -Path $valsFile -Encoding UTF8
+$tmp = $valsFile + '.tmp'
+$v | ConvertTo-Json | Set-Content -Path $tmp -Encoding UTF8
+Move-Item -Path $tmp -Destination $valsFile -Force
 if ($drvChanged) {
     Add-Type -AssemblyName System.Windows.Forms
     [System.Windows.Forms.MessageBox]::Show("A new AMD graphics driver was installed.`n`nA new driver can change how far your card undervolts, so the Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz.`nRe-run the tuner for verified values with this driver.", 'RDNA 4 Sweet-Spot Tuner') | Out-Null
@@ -1946,12 +1967,16 @@ if ($healed) {
 }
 Start-Sleep -Seconds 15
 Remove-Item $canary -Force -ErrorAction SilentlyContinue
-""".replace("__DIR__", WORK_DIR.replace("'", "''"))
-        with open(ps1, "w", encoding="utf-8-sig") as f:
-            f.write(script)
+""".replace("__DIR__", WORK_DIR.replace("'", "''")).replace("__SECURE__", SECURE_DIR.replace("'", "''"))
+        try:
+            with open(ps1, "w", encoding="utf-8-sig") as f:
+                f.write(script)
+        except Exception as e:
+            self.log(f"[!] Logon task not installed: could not write {ps1}: {e}")
+            return
         # keep the .bat as a manual helper (double-click = apply now)
         with open(os.path.join(WORK_DIR, "apply_sweetspot.bat"), "w", encoding="ascii") as bf:
-            bf.write('@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0apply_sweetspot.ps1"\r\n')
+            bf.write(f'@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "{ps1}"\r\n')
         tr = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \\"{ps1}\\"'
         # v3.5.14 (owner: a PowerShell window stayed open after every Windows start): at logon, before the desktop is ready,
         # -WindowStyle Hidden often fails to hide the console. Windows 11 can start it without any console (conhost --headless).
@@ -2034,6 +2059,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                 self._lock = threading.Lock()
                 self._buf = []
                 self._last = None
+                self._last_t = 0.0
                 self._th = threading.Thread(target=self._read, daemon=True)
                 self._th.start()
 
@@ -2057,6 +2083,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                         tuner.emit_telemetry(hotspot_c=d.get("hotspot_c"), power_w=d.get("power_w"), gfx_mhz=d.get("gpu_mhz"))
                         with self._lock:
                             self._last = d
+                            self._last_t = time.time()
                             self._buf.append(d)
                 except Exception:
                     pass
@@ -2067,9 +2094,16 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
                     self._buf.clear()
                     return out
 
-            def latest(self):
+            def latest(self, max_age=1.0):
+                """Last sample, or None once it is older than max_age seconds or the bridge has exited (v3.5.30:
+                a dead --monitor process, e.g. after a driver reset, must never feed the thermal guard old values)."""
                 with self._lock:
-                    return dict(self._last) if self._last else None
+                    if not self._last or not self.fresh(max_age):
+                        return None
+                    return dict(self._last)
+
+            def fresh(self, max_age=1.0):
+                return self._p.poll() is None and (time.time() - self._last_t) <= max_age
 
             def close(self):
                 try:
@@ -2197,7 +2231,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
 
     def _logon_task_exists(self):
         for task in AUTOSTART_TASKS:
-            r = subprocess.run(f'schtasks /Query /TN "{task}"', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
+            r = subprocess.run(["schtasks", "/Query", "/TN", task], capture_output=True, creationflags=CREATE_NO_WINDOW)
             if r.returncode == 0:
                 return True
         return False
@@ -2372,7 +2406,7 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
 
         try:
             for task in AUTOSTART_TASKS:
-                subprocess.run(f'schtasks /Delete /TN "{task}" /F', shell=True, capture_output=True, creationflags=CREATE_NO_WINDOW)
+                subprocess.run(["schtasks", "/Delete", "/TN", task, "/F"], capture_output=True, creationflags=CREATE_NO_WINDOW)
             self.log("Removed previous auto-apply logon tasks (a crash-reboot during tuning now always boots with factory values).")
             self.log("Phase 0: Detecting RDNA 4 hardware & measuring stock compute + VRAM bandwidth...")
             run_vram_preflight(log_fn=self.log)
