@@ -73,10 +73,32 @@ int main(int argc, char* argv[]) {
     std::string cmd = cmdArgv[0];
 
     ADLX_RESULT res = g_ADLXHelp.Initialize();
-    if (ADLX_FAILED(res)) {
-        std::cout << "{\"error\": \"ADLX initialization failed\", \"code\": " << res << "}" << std::endl;
-        std::cout.flush();
-        TerminateProcess(GetCurrentProcess(), 1);
+    // v3.5.30: some drivers (older or non-standard packages, e.g. 32.0.31044 installed for AI/VRAM reasons) make the
+    // normal init fail or list no GPU. ADLX then only sees the card in its legacy-driver mode - try that before giving up.
+    auto gpuCount = []() -> adlx_uint {
+        IADLXSystem* s = g_ADLXHelp.GetSystemServices();
+        if (s == nullptr) return 0;
+        IADLXGPUListPtr l;                       // released at the end of this lambda, before any Terminate()
+        if (ADLX_FAILED(s->GetGPUs(&l)) || l == nullptr) return 0;
+        return l->Size();
+    };
+    bool legacyInit = false;
+    if (ADLX_FAILED(res) || gpuCount() == 0) {
+        ADLX_RESULT first = res;
+        if (ADLX_SUCCEEDED(res)) g_ADLXHelp.Terminate();
+        ADLX_RESULT r2 = g_ADLXHelp.InitializeWithIncompatibleDriver();
+        if (ADLX_SUCCEEDED(r2) && gpuCount() > 0) {
+            res = r2; legacyInit = true;
+        } else {
+            if (ADLX_SUCCEEDED(r2)) g_ADLXHelp.Terminate();
+            res = g_ADLXHelp.Initialize();       // back to normal mode for the error path below
+            if (ADLX_FAILED(res)) {
+                std::cout << "{\"error\": \"ADLX initialization failed on this driver (normal: " << first << ", legacy-driver mode: " << r2
+                          << ") - the installed AMD driver has no usable ADLX\", \"code\": " << res << "}" << std::endl;
+                std::cout.flush();
+                TerminateProcess(GetCurrentProcess(), 1);
+            }
+        }
     }
 
     int exitCode = 0;
@@ -85,10 +107,12 @@ int main(int argc, char* argv[]) {
         IADLXGPUListPtr gpus;
         res = sys->GetGPUs(&gpus);
         if (ADLX_FAILED(res) || gpus == nullptr || gpus->Empty()) {
-            std::cout << "{\"error\": \"No AMD GPUs detected by ADLX\"}" << std::endl;
+            const char* ver = g_ADLXHelp.QueryVersion();
+            std::cout << "{\"error\": \"No AMD GPUs detected by ADLX (ADLX " << (ver ? ver : "?")
+                      << ", tried normal and legacy-driver mode) - this AMD driver does not expose the card to ADLX\"}" << std::endl;
             exitCode = 1;
         } else if (cmd == "--list-gpus") {
-            std::cout << "{\"status\": \"ok\", \"gpus\": [";
+            std::cout << "{\"status\": \"ok\", \"adlx_legacy_mode\": " << (legacyInit ? "true" : "false") << ", \"gpus\": [";
             bool first = true;
             for (adlx_uint i = 0; i < gpus->Size(); ++i) {
                 IADLXGPUPtr candidate;

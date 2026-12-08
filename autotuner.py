@@ -2424,6 +2424,9 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
             reset_res = self.call_bridge(["--reset"])
             if "error" in reset_res:
                 self.log(f"[ERROR] ADLX Bridge reset failed: {reset_res['error']}")
+                if "No AMD GPUs detected" in str(reset_res["error"]) or "ADLX initialization failed" in str(reset_res["error"]):
+                    self.log("[ERROR] The installed AMD driver does not give the tuner access to the card (AMD ADLX). The tuner needs "
+                             "a driver with ADLX / Adrenalin tuning support - nothing was changed on the card.")
                 self.open_log_on_failure()
                 return False
 

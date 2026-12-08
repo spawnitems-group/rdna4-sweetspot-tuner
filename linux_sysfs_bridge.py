@@ -8,6 +8,7 @@ import glob
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -46,8 +47,11 @@ def _gpu_name_for_device(device_path, pci_slot=""):
         except Exception:
             pass
     try:
-        cmd = f"lspci -s {pci_slot} 2>/dev/null" if pci_slot else "lspci -d 1002: 2>/dev/null | grep -iE 'vga|display' | head -1"
-        out = os.popen(cmd).read().strip()
+        # v3.5.30: no shell (pci_slot comes from sysfs, but keep it injection-proof)
+        args = ["lspci", "-s", pci_slot] if pci_slot else ["lspci", "-d", "1002:"]
+        res = subprocess.run(args, capture_output=True, text=True, timeout=5)
+        lines = [ln for ln in res.stdout.splitlines() if re.search(r"vga|display", ln, re.I)] if not pci_slot else res.stdout.splitlines()
+        out = (lines[0] if lines else "").strip()
         m = re.search(r"\[(Radeon[^\]]+)\]", out)
         if m:
             return "AMD " + m.group(1)

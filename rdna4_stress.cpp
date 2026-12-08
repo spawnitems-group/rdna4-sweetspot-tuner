@@ -48,7 +48,7 @@
 #include <thread>
 #include <vector>
 
-static const char* TOOL_VERSION = "1.8.4";
+static const char* TOOL_VERSION = "1.8.5";
 
 // ------------------------------------------------------------------------------------------------ small helpers
 using Clock = std::chrono::steady_clock;
@@ -528,9 +528,14 @@ static void begin() {
 }
 static void barrier(VkPipelineStageFlags src = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VkPipelineStageFlags dst = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) {
+    // v1.8.5: access masks follow the stage masks (Vulkan validation: HOST_READ needs the HOST stage, SHADER_WRITE a
+    // shader stage). Before, every barrier named all accesses – correct on AMD in practice, but outside the spec.
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    if (src & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) mb.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+    if (src & VK_PIPELINE_STAGE_TRANSFER_BIT) mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (dst & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) mb.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    if (dst & VK_PIPELINE_STAGE_TRANSFER_BIT) mb.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (dst & VK_PIPELINE_STAGE_HOST_BIT) mb.dstAccessMask |= VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(C.cmd, src, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 static double submit_wait(const char* what) {        // returns wall time in seconds
@@ -1103,6 +1108,9 @@ struct Vram {
         uint64_t want = fill_gb > 0 ? (uint64_t)(fill_gb * 1073741824.0) : (uint64_t)(free_b * (fill_pct / 100.0));
         uint64_t reserve = 400ull << 20;                     // leave room for the desktop + our other buffers
         if (want + reserve > free_b) want = free_b > reserve ? free_b - reserve : free_b / 2;
+        // v1.8.5: never bind more than the driver's maxStorageBufferRange per descriptor (AMD: 4 GB, some drivers 128 MB)
+        VkDeviceSize max_range = (VkDeviceSize)C.props.limits.maxStorageBufferRange & ~((16ull << 20) - 1);
+        if (max_range >= (16ull << 20) && chunk_bytes > max_range) chunk_bytes = max_range;
         if (want < chunk_bytes) chunk_bytes = std::max<VkDeviceSize>(16ull << 20, want & ~((16ull << 20) - 1));
         while ((uint64_t)chunks.size() * chunk_bytes + chunk_bytes <= want && chunks.size() < 256) {
             Buf b;

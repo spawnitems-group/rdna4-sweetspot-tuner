@@ -13,10 +13,14 @@
 // v3.5.16: besides FP16 it also runs FP8 (E4M3 in, FP16 out) and INT8 (in, INT32 out) matrices on the same matrix cores
 // (RDNA 4 WMMA) - ComfyUI's newer kernels and FP8/INT8 checkpoints use those paths (suggestion from r/ROCm). A data type
 // whose kernels hipBLASLt cannot find (e.g. RDNA 3 has no FP8) is skipped, FP16 is required.
+// v3.5.30: every single matmul result is compared bit for bit with the reference (before only the last one of each
+// batch). Two output slot sets alternate; one is copied back on a second stream while the GPU computes the other.
+// RDNA4_AIPROBE_SYNC=1 forces the synchronous path (same coverage, lower GPU duty) for comparison.
 // Usage: rdna4_aiprobe --pack <ai_pack dir> [--seconds 60] [--out result.json] [--info]
 // Output: one JSON line {"ok":..,"reason":..,"cycles":..,"seconds":..,"device":..}; exit 0 = clean, 2 = wrong result,
 //         3 = not usable (library missing, no GPU, ...). Same contract as ai_stress.py.
 // License: MIT (same as the tuner).
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -28,6 +32,9 @@
 #include <vector>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX   // windows.h min/max macros would break std::min / std::max
+#endif
 #include <windows.h>
 typedef HMODULE lib_t;
 static lib_t open_lib(const std::string& p) { return LoadLibraryExA(p.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH); }
@@ -65,6 +72,16 @@ static hipError_t (*hipFree_)(void*);
 static hipError_t (*hipMemcpy_)(void*, const void*, size_t, int);
 static hipError_t (*hipDeviceSynchronize_)();
 static const char* (*hipGetErrorString_)(hipError_t);
+// v3.5.30 (optional): copy-back on a second stream while the next batch computes. Missing -> synchronous fallback.
+typedef void* hipEvent_t;
+enum { hipStreamNonBlocking = 1, hipEventDisableTiming = 2 };
+static hipError_t (*hipStreamCreateWithFlags_)(hipStream_t*, unsigned);
+static hipError_t (*hipEventCreateWithFlags_)(hipEvent_t*, unsigned);
+static hipError_t (*hipEventRecord_)(hipEvent_t, hipStream_t);
+static hipError_t (*hipEventSynchronize_)(hipEvent_t);
+static hipError_t (*hipStreamWaitEvent_)(hipStream_t, hipEvent_t, unsigned);
+static hipError_t (*hipMemcpyAsync_)(void*, const void*, size_t, int, hipStream_t);
+static hipError_t (*hipHostMalloc_)(void**, size_t, unsigned);
 static hipblasStatus_t (*ltCreate)(void**);
 static hipblasStatus_t (*ltLayoutCreate)(void**, int, uint64_t, uint64_t, int64_t);
 static hipblasStatus_t (*ltDescCreate)(void**, int, int);
@@ -76,6 +93,7 @@ static hipblasStatus_t (*ltMatmul)(void*, void*, const void*, const void*, void*
                                    const void*, void*, void*, void*, const LtAlgo*, void*, size_t, hipStream_t);
 
 static std::string g_out;
+static std::string g_extra;   // v3.5.30: extra JSON fields (verify mode, burst runs, CPU wait/compare share)
 static auto g_t0 = std::chrono::steady_clock::now();
 static std::string g_device;
 static int g_pci_bus = -1;
@@ -114,8 +132,8 @@ static double elapsed() { return std::chrono::duration<double>(std::chrono::stea
 [[noreturn]] static void finish(int code, bool ok, const std::string& reason, long long cycles) {
     char buf[1024];
     snprintf(buf, sizeof buf, "{\"ok\": %s, \"reason\": \"%s\", \"cycles\": %lld, \"seconds\": %.1f, \"device\": \"%s\", \"pci_bus\": %d, "
-             "\"engine\": \"hipBLASLt (native)\", \"modes\": \"%s\", \"vram_gb\": 0, \"checked_gb\": 0}",
-             ok ? "true" : "false", esc(reason).c_str(), cycles, elapsed(), esc(g_device).c_str(), g_pci_bus, g_modes.c_str());
+             "\"engine\": \"hipBLASLt (native)\", \"modes\": \"%s\"%s, \"vram_gb\": 0, \"checked_gb\": 0}",
+             ok ? "true" : "false", esc(reason).c_str(), cycles, elapsed(), esc(g_device).c_str(), g_pci_bus, g_modes.c_str(), g_extra.c_str());
     printf("%s\n", buf);
     fflush(stdout);
     if (!g_out.empty()) { FILE* f = fopen(g_out.c_str(), "wb"); if (f) { fputs(buf, f); fclose(f); } }
@@ -151,6 +169,16 @@ int main(int argc, char** argv) {
         else if (a == "--gpu" && i + 1 < argc) req_gpu = argv[++i];
     }
     if (pack.empty()) finish(3, false, "--pack missing", 0);
+    {   // v3.5.30: LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH) / SetDllDirectory need an absolute path ("--pack ai_pack" failed)
+#ifdef _WIN32
+        char full[4096]; DWORD n = GetFullPathNameA(pack.c_str(), sizeof full, full, nullptr);
+        if (n > 0 && n < sizeof full) pack = full;
+#else
+        char* full = realpath(pack.c_str(), nullptr);
+        if (full) { pack = full; free(full); }
+#endif
+        while (pack.size() > 3 && (pack.back() == '\\' || pack.back() == '/')) pack.pop_back();
+    }
 #ifdef _WIN32
     {   // v3.5.16: Windows sleeps in 15.6 ms steps by default - the "2 ms pause" was really ~16 ms (62 runs/s, the GPU
         // idled at ~800 MHz, owner test 20:33: clean even at -190 mV). 1 ms timer resolution = real 2 ms pauses.
@@ -185,6 +213,10 @@ int main(int argc, char** argv) {
                load(hip, hipGetErrorString_, "hipGetErrorString");
     load(hip, hipDeviceGetPCIBusId_, "hipDeviceGetPCIBusId");
     load(hip, hipDeviceTotalMem_, "hipDeviceTotalMem");
+    bool ok_async = load(hip, hipStreamCreateWithFlags_, "hipStreamCreateWithFlags") && load(hip, hipEventCreateWithFlags_, "hipEventCreateWithFlags") &&
+                    load(hip, hipEventRecord_, "hipEventRecord") && load(hip, hipEventSynchronize_, "hipEventSynchronize") &&
+                    load(hip, hipStreamWaitEvent_, "hipStreamWaitEvent") && load(hip, hipMemcpyAsync_, "hipMemcpyAsync") &&
+                    (load(hip, hipHostMalloc_, "hipHostMalloc") || load(hip, hipHostMalloc_, "hipHostAlloc"));
     bool okl = load(lt, ltCreate, "hipblasLtCreate") && load(lt, ltLayoutCreate, "hipblasLtMatrixLayoutCreate") &&
                load(lt, ltDescCreate, "hipblasLtMatmulDescCreate") && load(lt, ltDescSetAttr, "hipblasLtMatmulDescSetAttribute") &&
                load(lt, ltPrefCreate, "hipblasLtMatmulPreferenceCreate") && load(lt, ltPrefSetAttr, "hipblasLtMatmulPreferenceSetAttribute") &&
@@ -233,33 +265,38 @@ int main(int argc, char** argv) {
     uint64_t ws = ws_bytes;
 
     struct Case {
-        std::string name; size_t in_sz, out_sz; void *dS = nullptr, *dD = nullptr, *desc = nullptr, *la = nullptr, *ld = nullptr;
-        LtHeur heur[1]; std::vector<uint8_t> ref, out; std::vector<void*> ring; int dim = 768; bool ok = false; float af = 1, bf = 0; int32_t ai = 1, bi = 0; bool int_scale = false;
+        std::string name; size_t in_sz, out_sz; void *dS = nullptr, *dD = nullptr, *desc = nullptr, *la = nullptr, *lb = nullptr, *ld = nullptr;
+        LtHeur heur[1]; std::vector<uint8_t> ref, out; void* slot_block[2] = {nullptr, nullptr}; int batch = 24; int dim = 768; int kdim = 0; bool ok = false; float af = 1, bf = 0; int32_t ai = 1, bi = 0; bool int_scale = false;
     };
     std::vector<Case> cases;
     uint64_t s = 7;
     auto lcg = [&]() { s = s * 6364136223846793005ULL + 1442695040888963407ULL; return s; };
     // try one configuration: in/out types, compute/scale type, op of A/B; true if hipBLASLt has a kernel and it computes
     auto setup = [&](Case& c, const std::vector<uint8_t>& host, int tin, int tout, int comp, int scale, int opa, int opb) -> bool {
-        const int D = c.dim;
-        if (!c.dS) { if (hipMalloc_(&c.dS, (size_t)D * D * c.in_sz) || hipMalloc_(&c.dD, (size_t)D * D * c.out_sz)) return false;
+        // D (M x M) = A (M x K) * B (K x M); A and B share one input buffer of M*K values. K = M for the PyTorch shape,
+        // v3.5.30: the load burst uses a large K (more math per output byte, so every result can be checked cheaply).
+        const int D = c.dim, K = c.kdim > 0 ? c.kdim : c.dim;
+        if (!c.dS) { if (hipMalloc_(&c.dS, (size_t)D * K * c.in_sz) || hipMalloc_(&c.dD, (size_t)D * D * c.out_sz)) return false;
                      hipMemcpy_(c.dS, host.data(), host.size(), hipMemcpyHostToDevice); }
-        void *desc = nullptr, *la = nullptr, *ld = nullptr, *pref = nullptr;
-        if (ltDescCreate(&desc, comp, scale) || ltLayoutCreate(&la, tin, D, D, D) || ltLayoutCreate(&ld, tout, D, D, D) || ltPrefCreate(&pref))
+        void *desc = nullptr, *la = nullptr, *lb = nullptr, *ld = nullptr, *pref = nullptr;
+        if (ltDescCreate(&desc, comp, scale) ||
+            (opa == HIPBLAS_OP_N ? ltLayoutCreate(&la, tin, D, K, D) : ltLayoutCreate(&la, tin, K, D, K)) ||
+            (opb == HIPBLAS_OP_N ? ltLayoutCreate(&lb, tin, K, D, K) : ltLayoutCreate(&lb, tin, D, K, D)) ||
+            ltLayoutCreate(&ld, tout, D, D, D) || ltPrefCreate(&pref))
             return false;
         ltDescSetAttr(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opa, sizeof opa);
         ltDescSetAttr(desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opb, sizeof opb);
         ltPrefSetAttr(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws);
         memset(c.heur, 0, sizeof c.heur);
         int found = 0;
-        if (ltHeuristic(h, desc, la, la, ld, ld, pref, 1, c.heur, &found) || found < 1) return false;
-        c.desc = desc; c.la = la; c.ld = ld; c.int_scale = (scale == HIP_R_32I);
+        if (ltHeuristic(h, desc, la, lb, ld, ld, pref, 1, c.heur, &found) || found < 1) return false;
+        c.desc = desc; c.la = la; c.lb = lb; c.ld = ld; c.int_scale = (scale == HIP_R_32I);
         return true;
     };
-    auto enqueue = [&](Case& c, void* d) -> int {
+    auto enqueue = [&](Case& c, void* d, hipStream_t stream = nullptr) -> int {
         const void* a = c.int_scale ? (const void*)&c.ai : (const void*)&c.af;
         const void* b = c.int_scale ? (const void*)&c.bi : (const void*)&c.bf;
-        return ltMatmul(h, c.desc, a, c.dS, c.la, c.dS, c.la, b, d, c.ld, d, c.ld, &c.heur[0].algo, dW, ws_bytes, nullptr);
+        return ltMatmul(h, c.desc, a, c.dS, c.la, c.dS, c.lb, b, d, c.ld, d, c.ld, &c.heur[0].algo, dW, ws_bytes, stream);
     };
     auto run = [&](Case& c) -> int {
         int st = enqueue(c, c.dD);
@@ -311,19 +348,22 @@ int main(int argc, char** argv) {
     for (auto& c : cases) g_modes += (g_modes.empty() ? "" : "+") + c.name;
     if (info) finish(0, true, "AI test pack works (hipBLASLt " + g_modes + " 768x768)", 1);
 
-    // Heavy load for the bursts (v3.5.16 / v3.5.29): 4096x4096 FP16 matmuls (~0.14 TFLOP each) - keeps GPU at full boost.
-    // v3.5.29: fast deterministic 3-uniform CLT normal approximation (zero log/sqrt/cos on 16.7M floats -> ~30x faster startup).
-    Case big; big.name = "FP16 4096"; big.in_sz = 2; big.out_sz = 2; big.dim = 4096;
+    // Heavy load for the bursts: v3.5.16 / v3.5.29 used 4096x4096 FP16 matmuls (32 MB result per 0.14 TFLOP - too much
+    // data to check every result without starving the GPU). v3.5.30: 2048x2048 results with K = 16384 - the same
+    // 0.14 TFLOP of matrix-core work per run, but only 8 MB to copy back and compare, so every single run is verified.
+    // Values: fast deterministic 3-uniform CLT normal approximation (no log/sqrt/cos on 33.5M values).
+    Case big; big.name = "FP16 GEMM (K=16384)"; big.in_sz = 2; big.out_sz = 2; big.dim = 2048; big.kdim = 16384; big.batch = 8;
     bool big_ok = false;
     {
-        std::vector<uint8_t> host((size_t)4096 * 4096 * 2);
+        const size_t nv = (size_t)big.dim * big.kdim;
+        std::vector<uint8_t> host(nv * 2);
         uint64_t s2 = 11;
         auto nxt_u = [&]() -> float {
             s2 = s2 * 6364136223846793005ULL + 1442695040888963407ULL;
             return (float)((int32_t)(s2 >> 40) - 8388608) * (1.0f / 8388608.0f);   // [-1, 1)
         };
         uint16_t* dst = reinterpret_cast<uint16_t*>(host.data());
-        for (size_t k = 0; k < (size_t)4096 * 4096; k++) {
+        for (size_t k = 0; k < nv; k++) {
             float g = (nxt_u() + nxt_u() + nxt_u()) * 0.05f;
             dst[k] = f2h(g);
         }
@@ -331,17 +371,33 @@ int main(int argc, char** argv) {
         if (big_ok) big_ok = first(big);
     }
 
-    // Load pattern (v3.5.16 / v3.5.29): every second runs
-    //   0.45 s heavy burst: 4096x4096 FP16 matmuls back to back (GPU solidly at full boost & 300+ W), verified bit for bit,
-    //   0.55 s high-clock 768x768 phase: 12 batched matmuls cycling across a 4-slot output ring (all 4 slots verified),
-    //          with a 1 ms transient gap every 6th batch so voltage/clock transitions occur at high boost instead of idle;
-    //   every 5th second the 768x768 phase runs FP8 / INT8 instead of FP16.
-    for (auto& c : cases) {
-        size_t ob = (size_t)N * N * c.out_sz;
-        for (int k = 0; k < 4; k++) { void* d = nullptr; if (hipMalloc_(&d, ob)) break; c.ring.push_back(d); }
+    // v3.5.30: EVERY matmul result is compared bit for bit with the reference (before: only the last of each batch,
+    // ~1 of 24 in the 768 phase and ~0.1 % in the 4096 burst). Each run of a batch writes its own output slot; two slot
+    // sets alternate, so while the GPU computes batch n the CPU copies batch n-1 back (second stream, copy engine) and
+    // compares it - the GPU queue stays full. Without the async HIP calls everything runs synchronously (same coverage).
+    long long cycles = 1;   // the reference run
+    std::vector<Case*> all;
+    for (auto& c : cases) all.push_back(&c);
+    if (big_ok) all.push_back(&big);
+    size_t host_bytes = 0;
+    for (Case* c : all) {
+        size_t ob = c->ref.size();
+        for (int k = 0; k < 2; k++)      // one contiguous block per slot set -> one copy per batch
+            if (hipMalloc_(&c->slot_block[k], ob * c->batch)) finish(3, false, "hipMalloc failed for the " + c->name + " output slots (VRAM full?)", 0);
+        host_bytes = std::max(host_bytes, ob * c->batch);
     }
-    long long cycles = 1;
-    size_t rr = 0;
+    hipStream_t sc = nullptr, sx = nullptr;
+    hipEvent_t ev_done[2] = {nullptr, nullptr};
+    hipEvent_t ev_copy = nullptr;
+    uint8_t* host = nullptr;
+    std::vector<uint8_t> host_pageable;
+    bool async = ok_async && !hipStreamCreateWithFlags_(&sc, hipStreamNonBlocking) && !hipStreamCreateWithFlags_(&sx, hipStreamNonBlocking) &&
+                 !hipEventCreateWithFlags_(&ev_done[0], hipEventDisableTiming) && !hipEventCreateWithFlags_(&ev_done[1], hipEventDisableTiming);
+    if (async && hipEventCreateWithFlags_(&ev_copy, hipEventDisableTiming)) async = false;
+    if (async && (hipHostMalloc_((void**)&host, host_bytes, 0) || !host)) async = false;   // pinned host memory
+    if (!async) { sc = nullptr; host_pageable.resize(host_bytes); host = host_pageable.data(); }
+    if (getenv("RDNA4_AIPROBE_SYNC")) { async = false; sc = nullptr; host_pageable.resize(host_bytes); host = host_pageable.data(); }
+
     auto check = [&](Case& c, const uint8_t* got, const char* phase) {
         if (memcmp(got, c.ref.data(), c.ref.size()) == 0) return;
         size_t bad = 0, n = c.ref.size() / c.out_sz;
@@ -351,57 +407,86 @@ int main(int argc, char** argv) {
                  c.dim, c.name.c_str(), phase, elapsed(), cycles, bad, n);
         finish(2, false, r, cycles);
     };
-    std::vector<uint8_t> tmp;
-    (void)big_ok;
-    // Load pattern (v3.5.29): 3.0 s period so AMD SMU 14's 1.0 s telemetry window sees real full boost & full power:
-    //   1.50 s heavy burst: 12-batched 4096x4096 FP16 matmuls back to back (zero bubbles -> ~3.0 GHz / 300+ W), verified bit for bit,
-    //   1.50 s high-clock 768x768 phase: 24 batched matmuls per sync (single D2H verify -> low PCIe overhead, high GPU duty),
-    //          with a 1 ms transient gap every 6th batch; every 3rd cycle runs FP8 / INT8 instead of FP16.
+    // compare all results of a batch against the reference, slots spread over up to 4 CPU threads
+    const unsigned hw = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
+    double t_wait = 0, t_cmp = 0;                     // time the CPU spent waiting for copies / comparing (reported)
+    auto now = []() { return std::chrono::steady_clock::now(); };
+    auto secs = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+    auto first_bad = [&](Case& c, int B) -> int {
+        const size_t ob = c.ref.size();
+        const unsigned nt = (B * ob < (2u << 20)) ? 1u : std::min<unsigned>(hw, (unsigned)B);
+        if (nt == 1) { for (int i = 0; i < B; i++) if (memcmp(host + i * ob, c.ref.data(), ob) != 0) return i; return -1; }
+        std::vector<int> bad(nt, -1); std::vector<std::thread> th;
+        for (unsigned t = 0; t < nt; t++)
+            th.emplace_back([&, t]() { for (int i = (int)t; i < B; i += (int)nt) if (memcmp(host + i * ob, c.ref.data(), ob) != 0) { bad[t] = i; return; } });
+        for (auto& x : th) x.join();
+        int r = -1; for (int b : bad) if (b >= 0 && (r < 0 || b < r)) r = b;
+        return r;
+    };
+    // copy one finished slot set back and compare every run in it
+    auto verify_set = [&](Case& c, int set, const char* phase) {
+        const size_t ob = c.ref.size(); const int B = c.batch;
+        auto t0 = now();
+        if (async) {
+            if (hipStreamWaitEvent_(sx, ev_done[set], 0) || hipMemcpyAsync_(host, c.slot_block[set], ob * B, hipMemcpyDeviceToHost, sx) ||
+                hipEventRecord_(ev_copy, sx))
+                finish(2, false, "GPU copy error during " + std::string(phase) + " (driver reset?)", cycles);
+            if (hipEventSynchronize_(ev_copy)) finish(2, false, "GPU error during " + std::string(phase) + " (driver reset?)", cycles);
+        } else if (hipMemcpy_(host, c.slot_block[set], ob * B, hipMemcpyDeviceToHost)) {
+            finish(2, false, "GPU copy error during " + std::string(phase) + " (driver reset?)", cycles);
+        }
+        auto t1 = now();
+        int bad = first_bad(c, B);
+        t_wait += secs(t0, t1); t_cmp += secs(t1, now());
+        if (bad >= 0) { cycles += bad; check(c, host + bad * ob, phase); }
+        cycles += B;
+    };
+    // run batches of case c until run time `until`, double-buffered; gap: 1 ms idle every 6th batch (voltage transients)
     auto t_loop = std::chrono::steady_clock::now();
     auto run_sec = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_loop).count(); };
-    long long partial_batches = 0;
-    while (run_sec() < seconds) {
-        double t = run_sec(), phase_t = fmod(t, 3.0);
-        if (phase_t < 1.50) {                                // heavy burst: full >1 s SMU window at full boost & full power
-            if (big_ok) {
-                int k = 0;
-                while (run_sec() - t < 1.50 && run_sec() < seconds) {
-                    for (int q = 0; q < 12; q++) {
-                        int st = enqueue(big, big.dD);
-                        if (st) finish(2, false, "hipBLASLt FP16 4096 matmul error " + std::to_string(st) + " (driver reset?)", cycles);
-                    }
-                    if (hipDeviceSynchronize_()) finish(2, false, "GPU error during a load burst (driver reset?)", cycles);
-                    k += 12;
-                }
-                tmp.resize(big.ref.size());
-                hipMemcpy_(tmp.data(), big.dD, tmp.size(), hipMemcpyDeviceToHost);
-                check(big, tmp.data(), "load burst");
-                cycles += k;
-            } else if (!cases[0].ring.empty()) {
-                Case& c = cases[0];
-                for (int k = 0; k < 96; k++) {
-                    int st = enqueue(c, c.ring[k % c.ring.size()]);
-                    if (st) finish(2, false, "hipBLASLt FP16 matmul error " + std::to_string(st) + " in a load burst (driver reset?)", cycles);
-                }
-                if (hipDeviceSynchronize_()) finish(2, false, "GPU error after a load burst (driver reset?)", cycles);
-                tmp.resize(c.ref.size());
-                for (void* d : c.ring) { hipMemcpy_(tmp.data(), d, tmp.size(), hipMemcpyDeviceToHost); check(c, tmp.data(), "load burst"); }
-                cycles += 96;
+    auto pump = [&](Case& c, double until, bool gap, const char* phase) {
+        int cur = 0, pending = -1;
+        do {
+            const int set = cur & 1;
+            for (int i = 0; i < c.batch; i++) {
+                int st = enqueue(c, (uint8_t*)c.slot_block[set] + (size_t)i * c.ref.size(), sc);
+                if (st) finish(2, false, "hipBLASLt " + c.name + " matmul error " + std::to_string(st) + " after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
             }
+            if (async ? (hipEventRecord_(ev_done[set], sc) != 0) : (hipDeviceSynchronize_() != 0))
+                finish(2, false, "hipBLASLt " + c.name + " sync error after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
+            if (pending >= 0) verify_set(c, pending, phase);   // overlaps with the batch just queued
+            pending = set; cur++;
+            if (gap && cur % 6 == 0) {
+                verify_set(c, pending, phase); pending = -1;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } while (run_sec() < until);
+        if (pending >= 0) verify_set(c, pending, phase);
+    };
+
+    // Load pattern (v3.5.29, 3.0 s period so AMD SMU 14's 1.0 s telemetry window sees real full boost & full power):
+    //   1.50 s heavy burst: 2048x2048 (K=16384) FP16 matmuls in batches of 8 (fallback: 768 FP16 batches of 24),
+    //   1.50 s high-clock 768x768 phase: batches of 24 with a 1 ms transient gap every 6th batch; every 3rd period it
+    //          runs FP8 / INT8 instead of FP16. Every single result of both phases is verified bit for bit.
+    size_t rr = 0;
+    long long burst_runs = 0;
+    while (run_sec() < seconds) {
+        double t = run_sec(), phase_t = fmod(t, 3.0), period0 = t - phase_t;
+        if (phase_t < 1.50) {
+            long long c0 = cycles;
+            pump(big_ok ? big : cases[0], std::min(seconds, period0 + 1.50), false, "load burst");
+            burst_runs += cycles - c0;
             continue;
         }
         bool other = cases.size() > 1 && (((long long)floor(t / 3.0)) % 3 == 2);
         Case& c = other ? cases[1 + (rr++ % (cases.size() - 1))] : cases[0];
-        for (int b = 0; b < 24; b++) {
-            int st = enqueue(c, c.dD);
-            if (st) finish(2, false, "hipBLASLt " + c.name + " matmul error " + std::to_string(st) + " after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
-        }
-        if (hipDeviceSynchronize_()) finish(2, false, "hipBLASLt " + c.name + " sync error after " + std::to_string(cycles) + " runs (driver reset?)", cycles);
-        hipMemcpy_(c.out.data(), c.dD, c.out.size(), hipMemcpyDeviceToHost);
-        check(c, c.out.data(), "partial load");
-        cycles += 24;
-        if ((++partial_batches % 6) == 0)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        pump(c, std::min(seconds, period0 + 3.0), true, "partial load");
+    }
+    {
+        char x[200]; double run = std::max(run_sec(), 1e-3);
+        snprintf(x, sizeof x, ", \"verify\": \"%s\", \"burst\": \"%s\", \"burst_runs\": %lld, \"cpu_wait_pct\": %.0f, \"cpu_compare_pct\": %.0f",
+                 async ? "all-async" : "all-sync", big_ok ? "2048xK16384" : "768", burst_runs, 100 * t_wait / run, 100 * t_cmp / run);
+        g_extra = x;
     }
     finish(0, true, "", cycles);
 }
