@@ -6,6 +6,18 @@ Automatic undervolt, VRAM clock and power-limit tuning built primarily for **AMD
 
 **No dependencies.** Everything the tuner needs ships in the download or comes with Windows / Linux and the AMD driver. No games, no extra tools, no installers. ROCm + PyTorch are an *optional* extra test.
 
+## In 60 seconds
+
+Your card gets more voltage than it needs. The tuner finds the lowest voltage at which **every result is still computed correctly**, adds a safety margin, tests everything hot – and keeps the values safe afterwards (crash detection, cold-start check, self-healing). Same speed, less power, heat and noise.
+
+1. Download and extract the release ZIP, double-click `CREATE_DESKTOP_SHORTCUT.bat` once.
+2. Start the tuner, leave the recommended choices, press **Start**, don't use the PC for ~20 minutes.
+3. Done. **Back to factory** undoes everything.
+
+📖 **[Short guide](docs/QUICKSTART.md)** · **[Kurzanleitung (Deutsch)](docs/QUICKSTART_DE.md)** · **[Problems & answers](docs/FAQ.md)** · in the app: **? Help** or **F1**
+
+Everything below is the technical detail.
+
 ---
 
 ## How it finds stable values (v3.5.30)
@@ -27,7 +39,7 @@ The tests cover what crashes games and AI apps:
 | **Steady full load** | classic heat soak |
 
 ### Stability check and fan curve (no tuning)
-Under **More options**: *Stability check* tests the **factory settings**, your **tuned values** or **your own values** (mV / MHz / %) with every load pattern, hot, for as long as you want – nothing is searched, afterwards everything is as before (passing own values can be kept with one click). Answers questions like "does my card crash even at stock?" or "are my values still stable after the driver update?". *Edit fan curve* changes the Adrenalin fan curve (5 points, Zero RPM, presets). Linux: `sudo python3 autotuner_linux.py --check stock` or `--check custom --uv -60 --vram 2700`.
+Under **More options**: *Stability check* tests the **factory settings**, your **tuned values** or **your own values** (mV / MHz / %) with every load pattern, hot, for as long as you want – nothing is searched, afterwards everything is as before (passing own values can be kept with one click). Answers questions like "does my card crash even at stock?" or "are my values still stable after the driver update?". *Edit fan curve* changes the Adrenalin fan curve (5 points, Zero RPM, presets). Linux: `sudo python3 autotuner_linux.py --check stock` or `--check custom --uv -60 --vram 2700`. Since v3.5.33 every check saves a **stability report** (`stability_reports/stability_<date>.txt`: result, checked values, every test with runs, errors, hottest hotspot, highest clock, power and memory bandwidth) – handy after a driver update, to compare summer and winter, or for an RMA. Typos in the fields (e.g. `+60` mV or `27000` MHz) are named with the allowed range instead of being changed silently.
 
 ### The search
 Every phase is tested **hot** – before *and during* the tests: before the voltage search, the VRAM search, each hardening round and the VRAM-only test the card is preheated with graphics load at the power limit until its hotspot stops rising (the log shows the temperatures), and during the tests every light load (boost trap, load jumps, AI cycles …) is interleaved with full graphics load, so the chip stays hot while it is checked. Silicon and GDDR6 fail first when hot – a value found on a cold card is not stable after an hour of gaming.
@@ -58,6 +70,7 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz → +2.4 % speed in the mixed load (−58 mV, 2793 MHz); **Quiet & cool** picked −30 % / −300 MHz → **266 → 177 W (−33 %) at −4.9 % compute**, +43 % efficiency (same temperature, back to back). Real numbers depend on the card and the game.
 
 ### After tuning – safety nets
+* **Help in the app, Linux self-check, cleaner code (v3.5.33):** a **? Help** button (and F1) with the 3-step quick start – shown once on the very first start – plus links to the [short guide](docs/QUICKSTART.md) and [problems & answers](docs/FAQ.md). Linux: `python3 autotuner_linux.py --diagnose` checks driver, OverDrive (`ppfeaturemask`), sensors, power / fan control, test engine and Vulkan without changing anything, and names the fix for every problem (no user or host names – safe to paste). The search engine is split into focused modules (`engine_*.py`), Windows and Linux share one copy of the OpenGL shaders, and GitLab CI now runs a code check (ruff), the tests on Python 3.10–3.13, 18 Linux bridge tests against a simulated amdgpu sysfs and a full simulated tuning run for every preset.
 * Values are re-applied silently at every logon (Windows task / Linux systemd service). Since v3.5.30 the files that run with admin / root rights live in folders only administrators can change: Windows `C:\Program Files\SpawnItems\RDNA4 SweetSpot Tuner\` (script + bridge; your values and `watchdog.log` stay in the tuner folder), Linux `/var/lib/rdna4-sweetspot/` (script, values, `watchdog_linux.log`).
 * **Crash canary:** a crash within 15 s after applying → the next start uses factory values.
 * **Self-healing:** if Windows (event 4101, or since v3.5.31 a GPU blue screen 0x116 / 0x117 / 0x141) or Linux (amdgpu reset in the kernel log) reports a driver reset, the next start applies safer values (+10 mV, −15 MHz VRAM) and tells you. Logged in `watchdog.log`.
@@ -105,28 +118,32 @@ The Linux version follows every Windows change and was verified on real **RX 907
 sh build_linux.sh                            # builds rdna4_stress (needs g++), Vulkan runtime: Mesa RADV
 sudo python3 autotuner_linux.py --preset stable --goal balanced
 ```
-Needs `amdgpu.ppfeaturemask=0xffffffff`. Options: `--list-gpus`, `--gpu <card|bus:N|slot>`, `--preset stable|standard|aggressive`, `--goal performance|balanced|efficiency`, `--power auto|off|manual --power-limit N`, `--no-clock-cap`, `--classic`, `--yes`, `--no-persist`, `--experimental-legacy`, `--reset` (back to factory + remove the boot service).
+Needs `amdgpu.ppfeaturemask=0xffffffff`. Not sure your system is ready? `python3 autotuner_linux.py --diagnose` (no sudo needed) checks everything and tells you how to fix each problem. Options: `--diagnose`, `--list-gpus`, `--gpu <card|bus:N|slot>`, `--preset stable|standard|aggressive`, `--goal performance|balanced|efficiency`, `--power auto|off|manual --power-limit N`, `--no-clock-cap`, `--classic`, `--yes`, `--no-persist`, `--experimental-legacy`, `--reset` (back to factory + remove the boot service).
 
 ## Building from source
 * **Windows:** `Build_Windows.bat` (Visual Studio Build Tools for the two small C++ helpers, Python + PyInstaller for the app). Without MSVC the prebuilt helpers are kept. Since v3.5.9 the app is built as a folder (`RX9070XT_SweetSpot_Tuner.exe` + `_internal`), never UPX-packed, with version information – self-extracting one-file exes are a common false-positive trigger for antivirus heuristics. Optional code signing: a local `sign_config.bat` (not in git) that sets `SIGN_CMD`.
 * **Antivirus warning?** Some scanners (e.g. Malwarebytes "Malware.AI") flag new, unsigned tools that need admin rights and change GPU settings. The source is public, the release has SHA-256 checksums and a VirusTotal link, and you can run the app straight from source: `python app_ui.py` as administrator (or `Start_Tuner.bat` in the source folder).
 * **Linux:** `build_linux.sh`.
 * **Shaders** (only when you change `shaders/*.comp`): `python shaders/compile_shaders.py` (needs `glslangValidator`) regenerates `rdna4_stress_spirv.h`.
-* **Offline engine test** (no GPU needed): `python3 tests/run_sim.py stable` simulates a card and runs the full search.
+* **Offline engine test** (no GPU needed): `python3 tests/run_sim.py balanced 1` simulates a card and runs the full search (deterministic for a given seed).
+* **Checks before a commit:** `verify.ps1` (Windows) or `ruff check . && python3 -m unittest discover -s tests` – the same as GitLab CI.
 
 ## Files
 | File | Purpose |
 |---|---|
 | `app_ui.py` | Windows app (tkinter) |
 | `autotuner.py` / `autotuner_linux.py` | hardware access + classic fallback search (Windows / Linux) |
-| `smart_engine.py` | the shared search algorithm (both platforms) |
+| `smart_engine.py` | the shared search algorithm (both platforms); its parts: `engine_runner.py` (running tests, crash guard), `engine_voltage.py` (voltage search, stability check), `engine_vram.py` (memory), `engine_harden.py` (final safety test, AI probe), `engine_power.py` (goal optimizer), `engine_common.py` (presets, limits) |
+| `gl_shaders.py`, `windows_logon_script.py` | OpenGL test shaders (Windows + Linux), the Windows sign-in script |
+| `check_report.py`, `ui_checks.py` | stability report file, checks of typed-in values |
 | `rdna4_stress.cpp`, `shaders/` | the test engine (Vulkan compute + ray queries) |
 | `preflight.py` | finds and closes interfering programs |
 | `rdna4_adlx_bridge.cpp` / `linux_sysfs_bridge.py` | driver access (AMD ADLX / amdgpu sysfs) |
 | `ai_stress.py` | optional AI soak (ROCm + PyTorch) |
 | `CREATE_DESKTOP_SHORTCUT.bat` | desktop + Start-menu shortcut with the logo |
 | `assets/` | SpawnItems logo (`spawnitems.ico`, `spawnitems_256.png`) |
-| `.gitlab-ci.yml` | CI: unit tests, Windows build, (prepared) code signing |
+| `.gitlab-ci.yml`, `pyproject.toml` | CI: code check (ruff), unit tests on Python 3.10–3.13, simulated tuning run, Windows build, (prepared) code signing |
+| `docs/QUICKSTART.md`, `docs/QUICKSTART_DE.md`, `docs/FAQ.md` | short guide (English / German), problems & answers |
 
 ## Code signing policy
 

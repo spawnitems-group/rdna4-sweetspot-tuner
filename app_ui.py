@@ -20,11 +20,12 @@ import i18n
 import preflight
 from i18n import _
 import smart_engine
+import ui_checks
 
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.32"
+APP_VERSION = "v3.5.33"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -458,6 +459,7 @@ def tip(widget, text, children=True):
 
 # Mouse-over texts for every function (plain language, what it does + when to use it)
 TIPS = {
+    "help": _("Quick start in 3 steps and answers to common problems (F1)."),
     "goal_gamer": _("Max FPS: highest speed. Raises the power limit and – only with \"Maximum\" – the max clock "
                   "(+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games."),
     "goal_balanced": _("Balanced (recommended): measures power limit × clock and picks the best speed per watt "
@@ -698,6 +700,9 @@ class SweetSpotApp:
         self.refresh_status()
         self.show_last_result()
         self.root.after(600, self.show_interrupted_run)
+        # v3.5.33: the 3-step quick start opens once on the very first start (not for people who already tuned)
+        if not i18n.saved_flag("help_seen") and not os.path.exists(self._state_path()):
+            self.root.after(900, lambda: self.open_help(first=True))
         if is_admin():   # v3.5.32: bring an older installed Windows-start script up to date (values untouched)
             def _refresh():
                 msg = refresh_logon_script()
@@ -889,7 +894,14 @@ class SweetSpotApp:
                                         fg=MUTED, bg=SURFACE, activebackground=RAISED, activeforeground=TEXT,
                                         border=LINE_STRONG, radius=8, pady=3, padx=10),
                             TIPS["lang"])
-        self.lang_btn.pack(side="right", padx=(0, 12))
+        self.lang_btn.pack(side="right", padx=(0, 8))
+        # v3.5.33: help in the app itself - quick start in 3 steps + answers to common problems (also F1)
+        self.help_btn = tip(RoundButton(head, text="?  " + _("Help"), command=self.open_help, font=F_SMALL,
+                                        fg=MUTED, bg=SURFACE, activebackground=RAISED, activeforeground=TEXT,
+                                        border=LINE_STRONG, radius=8, pady=3, padx=10),
+                            TIPS["help"])
+        self.help_btn.pack(side="right", padx=(0, 12))
+        self.root.bind("<F1>", lambda _e: self.open_help())
         led = Led(sb, bg=CANVAS)
         led.pack(side="left")
         lbl = tk.Label(sb, text=_("Checking your PC…"), font=F_BODY, fg=MUTED, bg=CANVAS)
@@ -1561,13 +1573,15 @@ class SweetSpotApp:
         if self.is_running:
             return
         mode = self.check_mode
-        try:
-            minutes = max(2, min(240, int(self.check_min.get())))
-            uv = int(self.own_uv.get() or 0) if mode == "custom" else 0
-            vram = int(self.own_vram.get()) if (mode == "custom" and self.own_vram.get().strip()) else None
-            pl = int(self.own_pl.get() or 0) if mode == "custom" else 0
-        except ValueError:
-            messagebox.showwarning(_("Stability check"), _("Please enter whole numbers (e.g. -60, 2700, 0)."))
+        # v3.5.33: say which field is wrong (range + example) instead of silently clamping a typo
+        minutes, err = ui_checks.check_minutes(self.check_min.get(), _)
+        uv, vram, pl = 0, None, 0
+        if not err and mode == "custom":
+            vals, err = ui_checks.check_own_values(self.own_uv.get(), self.own_vram.get(), self.own_pl.get(), _)
+            if vals:
+                uv, vram, pl = vals
+        if err:
+            messagebox.showwarning(_("Stability check"), err, parent=self.chk_win if self.chk_open else self.root)
             return
         if not self.preflight_dialog():
             return
@@ -1595,6 +1609,7 @@ class SweetSpotApp:
                                             experimental_rdna23=self.t_exp.get(), safety_mode=self.preset,
                                             fast_timing=self.t_fast.get(), keep_fan=self.t_keepfan.get(), autostart=self.t_auto.get(),
                                             gpu_id=self._gpu_id(), pci_bus=self._pci_bus())
+                self.tuner.app_version = APP_VERSION      # v3.5.33: named in the stability report
                 self.tuner.run_check(mode, uv, vram, pl, minutes)
             except Exception as e:
                 self.append_log(f"[ERROR] Stability check aborted: {e}")
@@ -1649,6 +1664,13 @@ class SweetSpotApp:
         else:
             self.info_text.config(text=_("Nothing was changed."))
         self.info_fan_link.pack_forget()
+        if getattr(self, "report_link", None) is not None:
+            self.report_link.destroy()
+            self.report_link = None
+        if r.get("report"):        # v3.5.33: every test of the check, to keep or to attach to an RMA / bug report
+            self.report_link = self.link(self.info_card, _("Open the stability report (every test, errors, temperatures) …"),
+                                         lambda p=r["report"]: self._open_file(p))
+            self.report_link.pack(anchor="w", padx=18, pady=(0, 12))
         self.info_card.pack(fill="x", pady=(10, 0), after=self.metric_grid)
         self.lastline.config(text="")
         if r.get("ok") and r.get("mode") == "custom" and messagebox.askyesno(
@@ -2145,6 +2167,11 @@ class SweetSpotApp:
     def start_tuning(self):
         if self.is_running:
             return
+        if self.t_vramonly.get():      # v3.5.33: a typo in the memory-test length is shown, not replaced by 10 minutes
+            _m, err = ui_checks.check_vram_minutes(self.vram_min.get(), _)
+            if err:
+                messagebox.showwarning(_("More options"), err, parent=self.opt_win if self.adv_open else self.root)
+                return
         if self.adv_open:
             self.toggle_advanced()
         if not self.preflight_dialog():
@@ -2303,6 +2330,9 @@ class SweetSpotApp:
         short.append(_("Tested error-free, incl. the AI test. Details: point at this box.") if r.get("ai")
                      else _("Tested error-free. Details: point at this box."))
         self.info_text.config(text="\n".join(short))
+        if getattr(self, "report_link", None) is not None:
+            self.report_link.destroy()
+            self.report_link = None
         self.info_fan_link.pack(anchor="w", padx=18, pady=(0, 12))
         self.info_card.pack(fill="x", pady=(10, 0), after=self.metric_grid)
         self.lastline.config(text="")
@@ -2380,6 +2410,51 @@ class SweetSpotApp:
         except Exception as e:
             self.write_log(f"[ERROR] Reset failed: {e}")
 
+    # ------------------------------------------------------------------ help (v3.5.33): quick start + common problems
+    HELP_DOCS = GITLAB_REPO_URL + "/-/blob/main/docs/"
+
+    def open_help(self, first=False):
+        if getattr(self, "_help_win", None) is not None and self._help_win.winfo_exists():
+            self._help_win.lift()
+            return
+        if first and (self.is_running or getattr(self, "_interrupt_shown", False)):
+            return
+        if first:
+            try:
+                i18n.save_flag("help_seen", True)
+            except OSError:
+                pass
+        w = self._help_win = tk.Toplevel(self.root)
+        w.title(_("Help"))
+        w.configure(bg=SURFACE)
+        w.transient(self.root)
+        w.resizable(False, False)
+        tk.Label(w, text=_("Quick start"), font=F_HEAD, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x", padx=18, pady=(14, 4))
+        for i, txt in enumerate((_("Choose what matters most to you. The recommended choice is already set."),
+                                 _("Choose how careful it should be. \"Standard\" fits almost everyone."),
+                                 _("Press Start and leave the PC alone for about 20 minutes. The screen may flicker or go black "
+                                   "for a second – that is part of the test.")), 1):
+            row = tk.Frame(w, bg=SURFACE)
+            row.pack(fill="x", padx=18, pady=3)
+            tk.Label(row, text=str(i), font=F_BODY_B, fg=ACCENT_INK, bg=ACCENT_SOFT, width=2).pack(side="left", anchor="n")
+            tk.Label(row, text=txt, font=F_BODY, fg=TEXT, bg=SURFACE, anchor="w", justify="left", wraplength=430).pack(side="left", padx=(10, 0))
+        tk.Label(w, text=_("Undo at any time with \"Back to factory\". If the PC ever crashes, the tuner makes its values "
+                           "safer by itself at the next start."), font=F_SMALL, fg=MUTED, bg=SURFACE, anchor="w", justify="left",
+                 wraplength=460).pack(fill="x", padx=18, pady=(8, 4))
+        tk.Label(w, text=_("Something does not work?"), font=F_BODY_B, fg=TEXT, bg=SURFACE, anchor="w").pack(fill="x", padx=18, pady=(10, 2))
+        for txt, url in ((_("Short guide (online) ↗"), self.HELP_DOCS + "QUICKSTART.md"),
+                         (_("Problems & answers (online) ↗"), self.HELP_DOCS + "FAQ.md")):
+            lnk = self.link(w, txt, lambda u=url: webbrowser.open(u))
+            lnk.pack(anchor="w", padx=18, pady=1)
+        tk.Label(w, text=_("When you ask for help, press \"Copy log\" and paste it – it contains no personal data."),
+                 font=F_SMALL, fg=FAINT, bg=SURFACE, anchor="w", justify="left", wraplength=460).pack(fill="x", padx=18, pady=(8, 0))
+        close = self.button(w, _("Got it") if first else _("Close"), w.destroy, primary=True)
+        close.pack(fill="x", padx=18, pady=(12, 14))
+        w.bind("<Escape>", lambda _e: w.destroy())
+        self._center_popup(w)
+        apply_titlebar_theme(w)
+        w.focus_set()
+
     def open_lang_popup(self):
         if self.is_running:
             return
@@ -2431,6 +2506,14 @@ class SweetSpotApp:
         self.root.clipboard_clear()
         self.root.clipboard_append(f"{APP_NAME} {APP_VERSION} – log ({len(lines)} lines)\n```\n" + "".join(lines) + "```\n")
         messagebox.showinfo(_("Log copied"), _("The log is in the clipboard – paste it into your Reddit comment or GitLab issue."))
+
+    def _open_file(self, path):
+        if not os.path.exists(path):
+            return
+        if os.name == "nt":
+            subprocess.Popen(["notepad.exe", path])
+        else:
+            webbrowser.open("file://" + path)
 
     def open_debug_log(self):
         if os.path.exists(LOG_FILE):

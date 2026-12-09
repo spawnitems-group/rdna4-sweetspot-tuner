@@ -148,3 +148,24 @@ def name_of(code):
 
 
 load(os.environ.get("RDNA4_LANG") or saved_lang() or _system_lang())
+
+
+def saved_flag(name):
+    """v3.5.33: small yes/no settings in ui_settings.json (e.g. "help_seen")."""
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            return bool(json.load(f).get(name))
+    except Exception:
+        return False
+
+
+def save_flag(name, value=True):
+    data = {}
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        pass
+    data[name] = bool(value)
+    with open(SETTINGS, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)

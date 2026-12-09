@@ -7,6 +7,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _isolate  # noqa: F401,E402
+import autotuner  # noqa: E402
 import smart_engine  # noqa: E402
 from test_engine_v3527 import _MockPlatform  # noqa: E402
 
@@ -41,7 +42,7 @@ class TestV3531(unittest.TestCase):
         self.assertEqual(smart_engine.PRESETS["aggressive"]["vram_guard"], 25)
 
     def test_logon_heal_catches_gpu_blue_screens(self):
-        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "autotuner.py"), encoding="utf-8").read()
+        src = autotuner.logon_script_text()       # v3.5.33: the script text lives in windows_logon_script.py
         self.assertIn("-in 278,279,321", src)                     # Kernel-Power 41 bugcheck 0x116 / 0x117 / 0x141
         self.assertIn("BugCheck|WER-SystemErrorReporting", src)
 

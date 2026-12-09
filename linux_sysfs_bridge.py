@@ -2,15 +2,23 @@
 """RDNA 4 Linux bridge: amdgpu OverDrive (pp_od_clk_voltage) + hwmon telemetry.
 
 Used as a module by autotuner_linux.py (class RDNA4LinuxSysfsBridge) and as a CLI by the systemd service:
-    linux_sysfs_bridge.py --status | --set-uv <mV> | --set-vram <MHz> <flag> | --set-power <percent> | --reset"""
+    linux_sysfs_bridge.py --status | --set-uv <mV> | --set-vram <MHz> <flag> | --set-power <percent> | --reset
+    linux_sysfs_bridge.py --diagnose [--json]   (v3.5.33: read-only system check with a fix for every problem)"""
 import argparse
 import glob
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import time
+
+# v3.5.33: roots are module variables so the tests can point them at a simulated sysfs tree (tests/test_linux_sysfs.py)
+SYSFS_DRM = "/sys/class/drm"
+SYSFS_AMDGPU_MODULE = "/sys/module/amdgpu"
+PP_OVERDRIVE_MASK = 0x4000      # amdgpu.ppfeaturemask bit that unlocks OverDrive (pp_od_clk_voltage)
 
 
 def _pci_slot_and_bus(device_path):
@@ -66,7 +74,7 @@ def _gpu_name_for_device(device_path, pci_slot=""):
 def list_amd_gpus():
     """Enumerate all AMD DRM GPUs, sorted with OverDrive-capable discrete GPUs first (iGPUs last)."""
     gpus = []
-    for idx, card in enumerate(sorted(glob.glob("/sys/class/drm/card[0-9]*/device"))):
+    for idx, card in enumerate(sorted(glob.glob(os.path.join(SYSFS_DRM, "card[0-9]*", "device")))):
         vendor_path = os.path.join(card, "vendor")
         if not os.path.exists(vendor_path):
             continue
@@ -162,6 +170,98 @@ def get_od_ranges(device_path):
     except Exception:
         pass
     return ranges
+
+
+def _ppfeaturemask():
+    """amdgpu.ppfeaturemask as int (None if the module parameter is not readable)."""
+    try:
+        with open(os.path.join(SYSFS_AMDGPU_MODULE, "parameters", "ppfeaturemask"), "r") as f:
+            return int(f.read().strip(), 0)
+    except Exception:
+        return None
+
+
+def diagnose(gpu=None):
+    """v3.5.33: everything the tuner needs on Linux, checked one by one, each with a plain fix.
+    Returns {"checks": [{"name", "ok": True|False|None, "detail", "fix"}], "ready": bool, ...}. Read-only: writes nothing.
+    Contains no user name, host name or home path, so the report can be posted in a bug report as it is."""
+    checks = []
+
+    def add(name, ok, detail, fix=""):
+        checks.append({"name": name, "ok": ok, "detail": detail, "fix": fix if ok is not True else ""})
+
+    add("Kernel", True, platform.release() or "unknown")
+    loaded = os.path.isdir(SYSFS_AMDGPU_MODULE)
+    add("amdgpu driver loaded", loaded, "yes" if loaded else "no",
+        "The amdgpu kernel driver is not loaded - RDNA 4 needs Linux 6.13 or newer with amdgpu.")
+    mask = _ppfeaturemask()
+    if mask is None:
+        add("OverDrive unlocked (ppfeaturemask)", None, "not readable",
+            "Add amdgpu.ppfeaturemask=0xffffffff to the kernel command line and reboot.")
+    else:
+        od_bit = bool(mask & PP_OVERDRIVE_MASK)
+        add("OverDrive unlocked (ppfeaturemask)", od_bit, hex(mask),
+            "Add amdgpu.ppfeaturemask=0xffffffff to the kernel command line (GRUB / systemd-boot) and reboot.")
+    gpus = list_amd_gpus()
+    add("AMD GPUs found", bool(gpus), ", ".join(f"{g['card']}: {g['name']} ({g['type']}, bus {g['pci_bus']}, "
+                                                 f"OverDrive {'yes' if g['overdrive'] else 'no'})" for g in gpus) or "none",
+        "No AMD GPU in /sys/class/drm - is the card in use by the amdgpu driver (not vfio / passthrough)?")
+    dev = find_amd_gpu(gpu)
+    add("GPU with OverDrive selected", bool(dev), os.path.basename(os.path.dirname(dev)) if dev else "none",
+        "No GPU exposes pp_od_clk_voltage - unlock OverDrive (ppfeaturemask) or pick the card with --gpu.")
+    info = {"gpu": None, "ranges": None}
+    if dev:
+        name = _gpu_name_for_device(dev, _pci_slot_and_bus(dev)[0])
+        info["gpu"] = name
+        rdna4 = bool(re.search(r"\b(9070|9060)\b", name))
+        add("RDNA 4 card", rdna4 or None, name,
+            "Not an RX 9070 / 9060 card - RX 6000/7000 work only with --experimental-legacy.")
+        r = get_od_ranges(dev)
+        info["ranges"] = r
+        add("Voltage offset range", r.get("vo_min", 0) < 0, f"{r.get('vo_min')} .. {r.get('vo_max')} mV",
+            "The driver offers no negative voltage offset - kernel too old (needs 6.13+) or OverDrive locked.")
+        add("Memory clock range", r.get("vram_max", 0) > r.get("vram_min", 0),
+            f"{r.get('vram_min')} .. {r.get('vram_max')} MHz (current max {r.get('mclk_cur', '?')} MHz)", "")
+        h = get_hwmon_path(dev)
+        add("hwmon sensors", bool(h), os.path.basename(h) if h else "none",
+            "No hwmon folder for the card - temperatures and power cannot be read (driver problem).")
+        if h:
+            hot = os.path.exists(os.path.join(h, "temp2_input"))
+            add("Hotspot temperature", hot, "temp2_input" if hot else "missing",
+                "No hotspot sensor - the tuner falls back to the edge temperature (less safety margin).")
+            pw = any(os.path.exists(os.path.join(h, n)) for n in ("power1_average", "power1_input"))
+            add("Power reading", pw, "yes" if pw else "missing", "No power sensor - the goal optimizer cannot measure efficiency.")
+            cap = os.path.exists(os.path.join(h, "power1_cap")) and read_int(os.path.join(h, "power1_cap_default")) > 0
+            add("Power limit control", cap, "power1_cap" if cap else "missing", "The power limit stays at factory (power1_cap not available).")
+            fan = os.path.exists(os.path.join(h, "pwm1_enable")) and os.path.exists(os.path.join(h, "pwm1"))
+            add("Fan control (fan boost)", fan or None, "pwm1" if fan else "missing",
+                "No pwm1 - the fans cannot be boosted for hot tests (tuning still works, tests may stop at the heat limit).")
+    root = (os.geteuid() == 0) if hasattr(os, "geteuid") else False
+    add("Root rights", root or None, "yes" if root else "no (needed to write values - run with sudo)",
+        "Run the tuner with sudo; reading this report works without.")
+    here = os.path.dirname(os.path.abspath(__file__))
+    stress = os.path.isfile(os.path.join(here, "rdna4_stress")) and os.access(os.path.join(here, "rdna4_stress"), os.X_OK)
+    add("rdna4_stress test engine built", stress, "yes" if stress else "no", "Run ./build_linux.sh once (needs g++ or clang++).")
+    vk = any(os.path.exists(p) for p in ("/usr/lib/libvulkan.so.1", "/usr/lib64/libvulkan.so.1", "/usr/lib/x86_64-linux-gnu/libvulkan.so.1"))
+    add("Vulkan runtime (libvulkan.so.1)", vk or None, "found" if vk else "not found in the usual places",
+        "Install the Vulkan loader + Mesa RADV (e.g. vulkan-radeon / mesa-vulkan-drivers).")
+    sysd = shutil.which("systemctl") is not None
+    add("systemd (apply at boot)", sysd or None, "yes" if sysd else "no", "Without systemd the values are not re-applied at boot (use --no-persist).")
+    ready = all(c["ok"] is not False for c in checks)
+    return {"status": "ok", "ready": ready, "checks": checks, **info}
+
+
+def format_diagnose(d):
+    """Plain-text report of diagnose(): one line per check, the fix below every problem."""
+    sym = {True: "[OK]  ", False: "[X]   ", None: "[?]   "}
+    out = ["RDNA 4 Sweet-Spot Tuner - Linux check", ""]
+    for c in d.get("checks", []):
+        out.append(f"{sym[c['ok']]}{c['name']}: {c['detail']}")
+        if c["ok"] is not True and c.get("fix"):
+            out.append(f"      -> {c['fix']}")
+    out += ["", "Ready to tune." if d.get("ready") else "Not ready yet - fix the [X] lines above, then run this check again.",
+            "Lines with [?] are optional or could not be checked."]
+    return "\n".join(out)
 
 
 class RDNA4LinuxSysfsBridge:
@@ -375,7 +475,13 @@ def main():
     parser.add_argument("--get-clock", action="store_true", help="Boost-clock cap support and range")
     parser.add_argument("--set-clock", type=int, help="Boost-clock cap (offset on RDNA 4, absolute MHz on RDNA 2/3)")
     parser.add_argument("--reset", action="store_true")
+    parser.add_argument("--diagnose", action="store_true", help="Check everything the tuner needs (read-only) and print a report")
+    parser.add_argument("--json", action="store_true", help="With --diagnose: machine-readable output")
     args = parser.parse_args()
+    if args.diagnose:
+        d = diagnose(args.gpu)
+        print(json.dumps(d) if args.json else format_diagnose(d))
+        sys.exit(0 if d["ready"] else 1)
     if args.list_gpus:
         print(json.dumps({"status": "ok", "gpus": list_amd_gpus()}))
         sys.exit(0)

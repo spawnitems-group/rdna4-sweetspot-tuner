@@ -22,6 +22,10 @@ else:
 st = {"uv":0,"vram":2500,"pl":0,"cap":None}
 def save(): json.dump(st, open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json"),"w"))
 save()
+# v3.5.33: every run starts clean (fake_stress call counter + card profile) -> same seed, same run
+for _old in (os.path.join(tempfile.gettempdir(), "sweetspot_sim_cnt"), os.path.join(d, "card_profile.json")):
+    if os.path.exists(_old):
+        os.remove(_old)
 class P:
     stop_event = threading.Event()
     def log(self, m): print(m)
@@ -64,6 +68,6 @@ e = se.SmartEngine(P(), d, sys.argv[1], vram_oc=True, base_vram=2500, vram_max_o
                      {"label":"Efficiency","pl_mode":"down","pl_max_pct":0,"pl_floor_pct":-20,"pl_max_loss":0.10,"objective":"eff",
                       "pl_grid":[0,-10,-20,-30],"clock_grid":[0,-200,-400]}))
 e.tool = w
-for k in e.cfg: 
+for k in e.cfg:
     if k.endswith("_s") and k != "ai_s": e.cfg[k] = 1
 print("RESULT", e.search())

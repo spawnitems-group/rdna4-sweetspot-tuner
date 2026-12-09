@@ -19,9 +19,8 @@ def _read(name, newline=None):
 
 
 def _logon_script():
-    src = _read("autotuner.py")
-    start = src.index('return r"""# RDNA 4 Sweet-Spot Tuner')
-    return src[start + len('return r"""'):src.index('"""', start + len('return r"""'))]
+    import windows_logon_script          # v3.5.33: the logon script template moved out of autotuner.py
+    return windows_logon_script.TEMPLATE
 
 
 class TestColdBootCheck(unittest.TestCase):

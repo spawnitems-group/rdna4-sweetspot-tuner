@@ -15,7 +15,9 @@ import traceback
 from ctypes import wintypes
 from datetime import datetime
 from vram_preflight import run_vram_preflight
+import check_report
 import smart_engine
+import windows_logon_script
 
 os.environ["SHIM_MCCOMPAT"] = "0x800000001"
 
@@ -244,177 +246,13 @@ def detect_radeon_gpu_name(gpu_id=None):
 
 
 
-LOGON_SCRIPT_VERSION = "3.5.32.1"   # bump when the logon script changes: the app then refreshes an installed older copy
+LOGON_SCRIPT_VERSION = windows_logon_script.LOGON_SCRIPT_VERSION   # v3.5.33: the script text lives in windows_logon_script.py
 
 
 def logon_script_text():
     """The logon script (apply + crash canary + self-healing + driver profiles + cold-boot check). It only needs the
     tuner folder and the admin-only folder - the values come from sweetspot_values.json at run time."""
-    return r"""# RDNA 4 Sweet-Spot Tuner – logon apply with crash canary + self-healing (generated, safe to read)
-# logon-script __LSV__
-# v3.5.30: this script and the bridge run from an admin-only folder; only the data lives in the tuner folder.
-$dir = '__DIR__'
-$bridge = Join-Path '__SECURE__' 'rdna4_adlx_bridge.exe'
-$valsFile = Join-Path $dir 'sweetspot_values.json'
-$canary = Join-Path $dir 'boot_canary.lock'
-$log = Join-Path $dir 'watchdog.log'
-function Note($m) { Add-Content -Path $log -Value ("[" + (Get-Date -Format s) + "] " + $m) }
-$tmp = $valsFile + '.tmp'
-# v3.5.32: the values in use are also remembered per AMD driver version (driver_profiles), so switching on purpose between
-# known drivers (e.g. one for gaming, an older one for AI work) restores that driver's own values instead of safer ones
-function SaveVals {
-    if ($v.driver) {
-        if ($null -eq $v.driver_profiles) { $v | Add-Member -NotePropertyName driver_profiles -NotePropertyValue ([pscustomobject]@{}) -Force }
-        $v.driver_profiles | Add-Member -NotePropertyName "$($v.driver)" -Force -NotePropertyValue ([pscustomobject]@{
-            uv_mv = $v.uv_mv; vram_mhz = $v.vram_mhz; vram_oc = $v.vram_oc; fast_timing = $v.fast_timing
-            power_pct = $v.power_pct; clock_cap = $v.clock_cap; saved = (Get-Date).ToString('o') })
-    }
-    $v | ConvertTo-Json -Depth 6 | Set-Content -Path $tmp -Encoding UTF8
-    Move-Item -Path $tmp -Destination $valsFile -Force
-}
-$v = $null
-$gpuArgs = @()
-if (Test-Path $valsFile) {
-    try {
-        $v = Get-Content $valsFile -Raw | ConvertFrom-Json
-        if ($null -ne $v.gpu_id -and "$($v.gpu_id)" -ne "") { $gpuArgs = @('--gpu', "$($v.gpu_id)") }
-    } catch {}
-}
-if (Test-Path $canary) {
-    & $bridge @gpuArgs --reset | Out-Null
-    Remove-Item $canary -Force
-    Note 'Previous logon crashed right after applying -> factory values this time.'
-    exit 1
-}
-if ($null -eq $v) { $v = Get-Content $valsFile -Raw | ConvertFrom-Json }
-$healed = $false
-try {
-    $since = [datetime]::Parse($v.last_apply)
-    $ev = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$since} -ErrorAction SilentlyContinue |
-            Where-Object { ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display') -or ($_.ProviderName -match 'amdkmdag|amduw' -and $_.Level -in 1,2) -or
-                           # v3.5.30: GPU blue screens (0x116 VIDEO_TDR_FAILURE, 0x117, 0x141) - e.g. at boot, when the driver
-                           # restores the tuned values before sign-in - are no Display 4101 event and were missed
-                           ($_.Id -eq 41 -and $_.ProviderName -match 'Kernel-Power' -and [int64]$_.Properties[0].Value -in 278,279,321) -or
-                           ($_.Id -eq 1001 -and $_.ProviderName -match 'BugCheck|WER-SystemErrorReporting' -and $_.Message -match '0x0000011[67]|0x00000141') })
-    if ($ev.Count -gt 0 -and ($v.uv_mv -lt 0 -or ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz))) {
-        $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
-        $v.uv_mv = [math]::Min(0, $v.uv_mv + $v.heal_mv)
-        if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - $v.heal_vram_mhz) }
-        $v.heals = $v.heals + 1
-        $healed = $true
-        Note ("GPU driver reset / GPU blue screen seen in the event log (" + $ev.Count + "x since last apply) -> safer values: " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz")
-    }
-} catch { Note ("Event log check failed: " + $_) }
-New-Item -ItemType File -Path $canary -Force | Out-Null
-& $bridge @gpuArgs --reset | Out-Null
-# v3.5.7: a new AMD driver can change how far a card undervolts (Reddit reports with 26.11.2). New driver -> safer
-# values once (+15 mV, -25 MHz VRAM) and a message to re-tune. v3.5.32: a driver this PC already ran the tuner's values
-# with (driver_profiles) gets exactly those values back - no penalty for switching between known drivers.
-$drvCtl = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Radeon*' })
-$drvNow = ($drvCtl | Where-Object { $v.gpu_name -and $_.Name -eq $v.gpu_name } | Select-Object -First 1).DriverVersion
-if (-not $drvNow) { $drvNow = ($drvCtl | Where-Object { $_.Name -match 'RX\s*\d' } | Select-Object -First 1).DriverVersion }
-if (-not $drvNow) { $drvNow = ($drvCtl | Select-Object -First 1).DriverVersion }
-$drvChanged = $false
-if ($v.driver -and $drvNow -and ($drvNow -ne $v.driver)) {
-    $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
-    $prof = $null
-    if ($null -ne $v.driver_profiles) { $prof = $v.driver_profiles.PSObject.Properties[$drvNow] }
-    SaveVals                                         # keep the values (incl. a heal above) for the driver being left
-    if ($prof) {
-        $q = $prof.Value
-        $v.uv_mv = [int]$q.uv_mv; $v.vram_mhz = [int]$q.vram_mhz; $v.vram_oc = [bool]$q.vram_oc
-        $v.fast_timing = [int]$q.fast_timing; $v.power_pct = [int]$q.power_pct; $v.clock_cap = $q.clock_cap
-        if ($healed) {                               # a crash since the last start: stay on the safe side with these too
-            $v.uv_mv = [math]::Min(0, $v.uv_mv + $v.heal_mv)
-            if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - $v.heal_vram_mhz) }
-        }
-        Note ("AMD driver switched (" + $v.driver + " -> " + $drvNow + "), known on this PC -> its own values: " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz")
-    } else {
-        $v.uv_mv = [math]::Min(0, $v.uv_mv + 15)
-        if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - 25) }
-        Note ("AMD driver changed (" + $v.driver + " -> " + $drvNow + ") -> safer values: " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz")
-        $drvChanged = $true
-    }
-    $v.driver = $drvNow
-}
-if ($v.power_pct -ne 0) { & $bridge @gpuArgs --set-power $v.power_pct | Out-Null }
-if ($v.legacy_abs) { & $bridge @gpuArgs --set-uv $v.uv_mv --legacy-abs | Out-Null } else { & $bridge @gpuArgs --set-uv $v.uv_mv | Out-Null }
-if ($v.vram_oc) { & $bridge @gpuArgs --set-vram $v.vram_mhz $v.fast_timing | Out-Null }
-if ($null -ne $v.clock_cap) { & $bridge @gpuArgs --set-clock $v.clock_cap | Out-Null }
-if ($null -ne $v.fan) { & $bridge @gpuArgs --set-fan $v.fan[0] $v.fan[1] | Out-Null }
-$v.last_apply = (Get-Date).ToString('o')
-SaveVals
-if ($drvChanged) {
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show("A new AMD graphics driver was installed.`n`nA new driver can change how far your card undervolts, so the Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz.`nRe-run the tuner for verified values with this driver.", 'RDNA 4 Sweet-Spot Tuner') | Out-Null
-}
-if ($healed) {
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show("Windows reported a graphics driver reset or a GPU blue screen since the last start.`n`nThe Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz.`nRe-run the tuner (preset Stable) for new verified values.", 'RDNA 4 Sweet-Spot Tuner') | Out-Null
-}
-Start-Sleep -Seconds 15
-Remove-Item $canary -Force -ErrorAction SilentlyContinue
-# v3.5.32 cold-boot check (owner PC 2026-12-08: blue screen 0x116 at a COLD boot with values that had passed every hot
-# test). The AMD driver restores the tuned values itself at boot, so the first start after tuning with a cold card is
-# the real test: (1) the event-log check above already caught a crash during the boot itself; (2) here, with the card
-# still cold, a short idle -> load-jump -> memory test runs at the tuned values. Wrong results / a GPU hang -> safer
-# values at once (+10 mV, -25 MHz VRAM), the next cold start checks again; 3 failures -> factory values.
-$stress = Join-Path '__SECURE__' 'rdna4_stress.exe'
-if ($v.coldboot_pending -and (Test-Path $stress)) {
-    $st = $null
-    try { $st = (& $bridge @gpuArgs --status | Out-String) | ConvertFrom-Json } catch {}
-    $hot = if ($st -and $st.hotspot_c) { [double]$st.hotspot_c } else { 0 }
-    # "cold" = the card's hotspot, not the uptime: with Windows Fast Startup a shutdown keeps the old boot time
-    if ($hot -gt 0 -and $hot -le 50) {
-        Note ("Cold-boot check: card at " + $hot + " C - testing " + $v.uv_mv + " mV / " + $v.vram_mhz + " MHz cold...")
-        # count the attempt BEFORE testing: if the test itself crashes the PC, the event-log check above makes the values
-        # safer at the next logon and this check runs again - after 3 attempts it ends with factory values
-        $v.coldboot_attempts = [int]$v.coldboot_attempts + 1
-        SaveVals
-        $sArgs = @(); if ($null -ne $v.pci_bus -and "$($v.pci_bus)" -ne "" -and [int]$v.pci_bus -ge 0) { $sArgs = @('--pci-bus', "$($v.pci_bus)") }
-        $fail = $null
-        foreach ($t in @(@('boost', '20'), @('transient', '20'), @('vram', '30'), @('gfxburst', '20'))) {
-            $out = & $stress --test $t[0] --seconds $t[1] --quiet @sArgs 2>$null | Out-String
-            $rc = $LASTEXITCODE
-            if ($rc -eq 2 -or $rc -eq 4) { $o = ($out.Trim() -replace '\s+', ' '); $fail = $t[0] + " (exit " + $rc + "): " + $o.Substring(0, [math]::Min(160, $o.Length)); break }
-            if ($rc -eq 3) { Note ("Cold-boot check: " + $t[0] + " could not run - skipped") }
-        }
-        if ($null -eq $fail) {
-            $v.coldboot_pending = $false
-            $v.coldboot_verified = (Get-Date).ToString('o')
-            Note "Cold-boot check passed - the values hold on a cold card too."
-            $msg = $null   # a pass is logged only (watchdog.log + app); users see a window only when something was changed
-        } else {
-            & $bridge @gpuArgs --reset | Out-Null
-            $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
-            if ($v.coldboot_attempts -ge 3) {
-                $v.uv_mv = 0; $v.vram_oc = $false; $v.coldboot_pending = $false
-                $msg = "The cold-boot check failed 3 times.`n`nThe Sweet-Spot Tuner switched to factory voltage and memory clock. Please re-run the tuner with the preset Safest."
-            } else {
-                $v.uv_mv = [math]::Min(0, $v.uv_mv + 10)
-                if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - 25) }
-                $msg = "The cold-boot check found a problem with your tuned values on a cold card ($fail).`n`nThe Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz. The next cold start checks them again."
-            }
-            Note ("Cold-boot check FAILED: " + $fail + " -> " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz (VRAM OC " + $v.vram_oc + ")")
-            if ($v.power_pct -ne 0) { & $bridge @gpuArgs --set-power $v.power_pct | Out-Null }
-            if ($v.legacy_abs) { & $bridge @gpuArgs --set-uv $v.uv_mv --legacy-abs | Out-Null } else { & $bridge @gpuArgs --set-uv $v.uv_mv | Out-Null }
-            if ($v.vram_oc) { & $bridge @gpuArgs --set-vram $v.vram_mhz $v.fast_timing | Out-Null }
-            if ($null -ne $v.clock_cap) { & $bridge @gpuArgs --set-clock $v.clock_cap | Out-Null }
-            if ($null -ne $v.fan) { & $bridge @gpuArgs --set-fan $v.fan[0] $v.fan[1] | Out-Null }
-            $v.last_apply = (Get-Date).ToString('o')   # a driver reset caused by this test is already handled - not twice
-        }
-        SaveVals
-        if ($msg) {
-            Add-Type -AssemblyName System.Windows.Forms
-            [System.Windows.Forms.MessageBox]::Show($msg, 'RDNA 4 Sweet-Spot Tuner') | Out-Null
-        }
-    } elseif ($hot -gt 50) {
-        Note ("Cold-boot check postponed: card already at " + $hot + " C - it runs at the next start after a full shutdown.")
-    } else {
-        Note "Cold-boot check postponed: no temperature reading from the driver."
-    }
-}
-""".replace("__DIR__", WORK_DIR.replace("'", "''")).replace("__SECURE__", SECURE_DIR.replace("'", "''")).replace(
+    return windows_logon_script.TEMPLATE.replace("__DIR__", WORK_DIR.replace("'", "''")).replace("__SECURE__", SECURE_DIR.replace("'", "''")).replace(
         "__LSV__", LOGON_SCRIPT_VERSION)
 
 
@@ -475,149 +313,7 @@ class PIXELFORMATDESCRIPTOR(ctypes.Structure):
     ]
 
 
-GLSL_INIT_SHADER = b"""#version 430
-layout(local_size_x = 256) in;
-layout(std430, binding = 0) buffer DataBuf {
-    vec4 data[];
-};
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    uint lane = idx & 1023u;
-    float base = 0.5f + float(lane) * 0.00048828125f;
-    data[idx] = vec4(base, base * 1.1f, base * 1.2f, base * 1.3f);
-}
-"""
-
-GLSL_CORE_SHADER = b"""#version 430
-layout(local_size_x = 256) in;
-layout(std430, binding = 0) buffer DataBuf {
-    vec4 data[];
-};
-shared vec4 s_tile[256];
-uniform int u_iters;
-uniform float u_gain;
-uniform float u_bias;
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    uint lid = gl_LocalInvocationID.x;
-    // v3.5.7 race fix (GitLab issue #1, reported by Kad-ffs): idx ^ 512 lay in ANOTHER workgroup that writes data[] in
-    // the same dispatch -> read/write race -> false \"bit-flips\" on healthy GPUs. idx ^ 128 stays inside this 256-wide
-    // workgroup, and every read happens before barrier(), every write after it.
-    uint partner = idx ^ 128u;
-    vec4 v = data[idx];
-    vec4 p = data[partner];
-    s_tile[lid] = v + p * 0.0001f;
-    barrier();
-    vec4 lds_val = s_tile[lid ^ 13u] * 0.0000001f;
-    for (int i = 0; i < u_iters; ++i) {
-        v = fma(v, vec4(u_gain), vec4(u_bias) + lds_val);
-        vec4 r = inversesqrt(abs(v) + vec4(1.0001f));
-        v = sin(v) * cos(v) + v + r * 0.00001f;
-    }
-    data[idx] = v;
-}
-"""
-
-GLSL_VRAM_BW_SHADER = b"""#version 430
-layout(local_size_x = 256) in;
-layout(std430, binding = 0) readonly buffer SrcBuf {
-    vec4 src_data[];
-};
-layout(std430, binding = 1) writeonly buffer DstBuf {
-    vec4 dst_data[];
-};
-uniform float u_scale;
-void main() {
-    uint tid = gl_GlobalInvocationID.x;
-    uint step_elems = 2097152u;
-    vec4 a0 = src_data[tid];
-    vec4 a1 = src_data[tid + step_elems];
-    vec4 a2 = src_data[tid + step_elems * 2u];
-    vec4 a3 = src_data[tid + step_elems * 3u];
-    vec4 a4 = src_data[tid + step_elems * 4u];
-    vec4 a5 = src_data[tid + step_elems * 5u];
-    vec4 a6 = src_data[tid + step_elems * 6u];
-    vec4 a7 = src_data[tid + step_elems * 7u];
-    vec4 sum = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
-    dst_data[tid] = sum * u_scale;
-    dst_data[tid + step_elems * 4u] = (a0 - a7) * u_scale;
-}
-"""
-
-
-
-GLSL_RT_BVH_SHADER = b"""#version 430
-layout(local_size_x = 256) in;
-// v3.5.27 race fix (GitLab issue #1, Kad-ffs): ping-pong between separate readonly SrcBuf and writeonly DstBuf.
-// In-place data[idx] = vec4(...) had a cross-workgroup data race against neighbour reads data[fetch_idx],
-// causing false "Deterministic ALU bit-flip" failures on healthy GPUs at stock settings.
-layout(std430, binding = 0) readonly buffer SrcBuf {
-    vec4 data[];
-};
-layout(std430, binding = 1) writeonly buffer DstBuf {
-    vec4 dst_data[];
-};
-uniform int u_bounces;
-uniform uint u_seed;
-
-uint wang_hash(uint s) {
-    s = (s ^ 61u) ^ (s >> 16u);
-    s *= 9u;
-    s = s ^ (s >> 4u);
-    s *= 0x27d4eb2du;
-    s = s ^ (s >> 15u);
-    return s;
-}
-
-float rand01(inout uint state) {
-    state = wang_hash(state);
-    return float(state & 0x00FFFFFFu) / 16777216.0f;
-}
-
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    uint rng = (idx & 1023u) ^ (u_seed * 747796405u + 2891336453u);
-    vec3 ro = vec3(0.0f, 0.0f, -4.5f);
-    vec3 rd = normalize(vec3(rand01(rng) * 2.0f - 1.0f, rand01(rng) * 2.0f - 1.0f, 1.5f));
-    vec3 acc = vec3(0.0f);
-    vec3 throughput = vec3(1.0f);
-
-    for (int b = 0; b < u_bounces; ++b) {
-        float t_min = 1e20f;
-        vec3 hit_n = vec3(0.0f, 1.0f, 0.0f);
-        bool hit = false;
-        // 16 procedural spheres + divergent memory fetch to mimic BVH/RT cache thrashing
-        for (int s = 0; s < 16; ++s) {
-            uint fetch_idx = (idx + uint(s * 997 + b * 31)) & 16777215u;
-            vec4 sph = data[fetch_idx];
-            vec3 center = vec3(sin(float(s) + sph.x) * 2.2f, cos(float(s) * 1.3f + sph.y) * 2.2f, float(s) * 0.45f);
-            float rad = 0.45f + 0.15f * fract(sph.z);
-            vec3 oc = ro - center;
-            float b_dot = dot(oc, rd);
-            float c_dot = dot(oc, oc) - rad * rad;
-            float disc = b_dot * b_dot - c_dot;
-            if (disc > 0.0f) {
-                float t = -b_dot - sqrt(disc);
-                if (t > 0.001f && t < t_min) {
-                    t_min = t;
-                    hit_n = normalize((ro + rd * t) - center);
-                    hit = true;
-                }
-            }
-        }
-        if (!hit) {
-            acc += throughput * vec3(0.15f, 0.25f, 0.45f);
-            break;
-        }
-        ro = ro + rd * t_min + hit_n * 0.002f;
-        vec3 rnd_dir = normalize(hit_n + vec3(rand01(rng) - 0.5f, rand01(rng) - 0.5f, rand01(rng) - 0.5f));
-        rd = reflect(rd, rnd_dir);
-        throughput *= vec3(0.78f, 0.82f, 0.88f);
-        acc += throughput * 0.05f;
-    }
-    dst_data[idx] = vec4(acc, data[idx].w);
-}
-"""
+from gl_shaders import GLSL_CORE_SHADER, GLSL_INIT_SHADER, GLSL_RT_BVH_SHADER, GLSL_VRAM_BW_SHADER  # noqa: E402  (v3.5.33)
 
 
 class RDNA4AutoTuner:
@@ -2464,6 +2160,16 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         self.log("=" * 72)
         self.result_plain = {"check": True, "mode": mode, "ok": ok, "why": res.get("why", ""), "minutes": int(minutes),
                              "rounds": res.get("rounds", 0), "hot_max": res.get("hot_max"), "uv": uv, "vram": vram, "power": power}
+        # v3.5.33: a stability report file (every test with runs, errors, temperatures) - to keep or attach to an RMA
+        try:
+            text = check_report.build_report(self.result_plain, getattr(eng, "check_tests", None), gpu=gpu_name,
+                                             driver=self.driver_version() or "", app_version=getattr(self, "app_version", ""))
+            path = check_report.save_report(WORK_DIR, text)
+            if path:
+                self.result_plain["report"] = path
+                self.log(f"Stability report saved: {os.path.relpath(path, WORK_DIR)}")
+        except Exception as e:
+            self.log(f"[!] Stability report not written: {e}")
         self.emit_telemetry(**({"phase": "completed"} if ok else {}), progress=1.0, eta_sec=0)
         return ok
 

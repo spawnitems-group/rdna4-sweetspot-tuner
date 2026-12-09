@@ -1,5 +1,6 @@
-# RDNA 4 Sweet-Spot Tuner - GitLab CI (v3.5.32)
-#   test    : unit tests on Linux (every push / merge request)
+# RDNA 4 Sweet-Spot Tuner - GitLab CI (v3.5.33)
+#   test    : code check (ruff) + unit tests and the simulated full tuning run on Python 3.10-3.13, PowerShell syntax
+#             check of the Windows sign-in script (every push / merge request)
 #   build   : Windows exes + ZIP on GitLab's hosted Windows runner (automatic for version tags, a manual button on other
 #             pipelines - Windows runner minutes are expensive; the ZIP is kept 30 days)
 #   sign    : SignPath (free for open source, certificate "SignPath Foundation") - only for version tags, after approval
@@ -12,14 +13,44 @@ stages: [test, build, sign, release]
 
 variables:
   ADLX_REPO: "https://github.com/GPUOpen-LibrariesAndSDKs/ADLX.git"   # AMD ADLX SDK (MIT), fetched at build time
-  ADLX_REF: "main"                                                     # TODO: pin to a release tag / commit
+  ADLX_REF: "v2.0"                                                     # pinned (v3.5.33): the SDK version the bridge is built and tested with
 
-unit_tests:
+lint:
   stage: test
   image: python:3.12-slim
   script:
-    - python -m py_compile *.py
+    - python -m pip install --quiet "ruff>=0.6,<1"
+    - ruff check .                      # rules in pyproject.toml
+
+unit_tests:
+  stage: test
+  image: python:${PY}-slim
+  parallel:
+    matrix:
+      - PY: ["3.10", "3.11", "3.12", "3.13"]
+  script:
+    - python -m py_compile *.py tests/*.py
     - python -m unittest discover -s tests -v
+    # whole smart-engine run against a simulated GPU (deterministic): must end with a RESULT line for every preset
+    - for p in rock_solid balanced aggressive; do python tests/run_sim.py $p 1 > sim_$p.log 2>&1; grep -q "^RESULT {'uv'" sim_$p.log || { tail -30 sim_$p.log; exit 1; }; done
+
+# v3.5.33: the Windows sign-in script carries the crash canary, self-healing and cold-boot check - a syntax error there
+# would switch them all off without a message, so the generated script is parsed by PowerShell on every push
+logon_script_render:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - python tests/dump_logon_script.py ci_apply_sweetspot.ps1
+  artifacts:
+    paths: [ci_apply_sweetspot.ps1]
+    expire_in: 1 day
+
+logon_script_syntax:
+  stage: test
+  image: mcr.microsoft.com/powershell:lts-ubuntu-22.04
+  needs: [logon_script_render]
+  script:
+    - pwsh -NoProfile -File tests/check_ps_syntax.ps1 ci_apply_sweetspot.ps1
 
 build_windows:
   stage: build

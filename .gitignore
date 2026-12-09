@@ -54,3 +54,7 @@ GEMINI.md
 .idea/
 *.local.*
 .env
+
+# v3.5.33: stability reports stay on this PC
+stability_reports/
+.ruff_cache/

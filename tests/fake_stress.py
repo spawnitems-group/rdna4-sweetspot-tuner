@@ -6,6 +6,15 @@ import random
 import sys
 import tempfile
 import time
+import zlib
+
+# v3.5.33: deterministic - each call is seeded from its arguments + a call counter, so the same run_sim.py seed gives
+# the same run every time (CI compares whole runs; before, every call drew fresh random numbers)
+_cnt_file = os.path.join(tempfile.gettempdir(), "sweetspot_sim_cnt")
+_cnt = int(open(_cnt_file).read()) if os.path.exists(_cnt_file) else 0
+with open(_cnt_file, "w") as _f:
+    _f.write(str(_cnt + 1))
+random.seed(zlib.crc32((" ".join(sys.argv[1:]) + str(_cnt)).encode()))
 with open(os.path.join(tempfile.gettempdir(), "sweetspot_sim_hw.json"), encoding="utf-8") as _f:
     st = json.load(_f)
 a = sys.argv; t = a[a.index("--test")+1]; sec = float(a[a.index("--seconds")+1])

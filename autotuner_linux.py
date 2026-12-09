@@ -18,6 +18,7 @@ os.environ["DRI_PRIME"] = "1"
 
 from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
 import preflight
+import check_report
 import smart_engine
 
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -96,74 +97,7 @@ SAFETY_PROFILES = {
     }
 }
 
-GLSL_INIT_SHADER = b"""#version 430
-layout(local_size_x = 256) in;
-layout(std430, binding = 0) buffer DataBuf {
-    vec4 data[];
-};
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    uint lane = idx & 1023u;
-    float base = 0.5f + float(lane) * 0.00048828125f;
-    data[idx] = vec4(base, base * 1.1f, base * 1.2f, base * 1.3f);
-}
-"""
-
-GLSL_CORE_SHADER = b"""#version 430
-layout(local_size_x = 256) in;
-layout(std430, binding = 0) buffer DataBuf {
-    vec4 data[];
-};
-shared vec4 s_tile[256];
-uniform int u_iters;
-uniform float u_gain;
-uniform float u_bias;
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    uint lid = gl_LocalInvocationID.x;
-    // v3.5.7 race fix (GitLab issue #1, reported by Kad-ffs): idx ^ 512 lay in ANOTHER workgroup that writes data[] in
-    // the same dispatch -> read/write race -> false \"bit-flips\" on healthy GPUs. idx ^ 128 stays inside this 256-wide
-    // workgroup, and every read happens before barrier(), every write after it.
-    uint partner = idx ^ 128u;
-    vec4 v = data[idx];
-    vec4 p = data[partner];
-    s_tile[lid] = v + p * 0.0001f;
-    barrier();
-    vec4 lds_val = s_tile[lid ^ 13u] * 0.0000001f;
-    for (int i = 0; i < u_iters; ++i) {
-        v = fma(v, vec4(u_gain), vec4(u_bias) + lds_val);
-        vec4 r = inversesqrt(abs(v) + vec4(1.0001f));
-        v = sin(v) * cos(v) + v + r * 0.00001f;
-    }
-    data[idx] = v;
-}
-"""
-
-GLSL_VRAM_BW_SHADER = b"""#version 430
-layout(local_size_x = 256) in;
-layout(std430, binding = 0) readonly buffer SrcBuf {
-    vec4 src_data[];
-};
-layout(std430, binding = 1) writeonly buffer DstBuf {
-    vec4 dst_data[];
-};
-uniform float u_scale;
-void main() {
-    uint tid = gl_GlobalInvocationID.x;
-    uint step_elems = 2097152u;
-    vec4 a0 = src_data[tid];
-    vec4 a1 = src_data[tid + step_elems];
-    vec4 a2 = src_data[tid + step_elems * 2u];
-    vec4 a3 = src_data[tid + step_elems * 3u];
-    vec4 a4 = src_data[tid + step_elems * 4u];
-    vec4 a5 = src_data[tid + step_elems * 5u];
-    vec4 a6 = src_data[tid + step_elems * 6u];
-    vec4 a7 = src_data[tid + step_elems * 7u];
-    vec4 sum = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
-    dst_data[tid] = sum * u_scale;
-    dst_data[tid + step_elems * 4u] = (a0 - a7) * u_scale;
-}
-"""
+from gl_shaders import GLSL_CORE_SHADER, GLSL_INIT_SHADER, GLSL_VRAM_BW_SHADER  # noqa: E402  (v3.5.33)
 
 
 class RDNA4LinuxAutoTuner:
@@ -1167,6 +1101,17 @@ WantedBy=multi-user.target
         else:
             self.log(f" RESULT: check not finished ({res.get('why')}).")
         self.log("   GPU reset to factory values; tuned values come back at the next boot (systemd service).")
+        # v3.5.33: the same stability report file as on Windows (stability_reports/ next to the program)
+        try:
+            import platform
+            plain = {"check": True, "mode": mode, "ok": ok, "why": res.get("why", ""), "minutes": int(minutes),
+                     "rounds": res.get("rounds", 0), "hot_max": res.get("hot_max"), "uv": int(uv or 0), "vram": vram, "power": int(power or 0)}
+            path = check_report.save_report(WORK_DIR, check_report.build_report(
+                plain, getattr(eng, "check_tests", None), gpu=gpu_name, driver="Linux " + platform.release()))
+            if path:
+                self.log(f" Stability report saved: {os.path.relpath(path, WORK_DIR)}")
+        except Exception as e:
+            self.log(f"[!] Stability report not written: {e}")
         self.log("=" * 72)
         return ok
 
@@ -1530,7 +1475,14 @@ if __name__ == "__main__":
     parser.add_argument("--ai-pack-remove", action="store_true", help="Delete the AI test pack and exit")
     parser.add_argument("--reset", action="store_true",
                         help="Back to factory: reset voltage, memory clock, power limit and clock cap, remove the boot service, exit")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="Check everything the tuner needs (driver, OverDrive, sensors, test engine) and print a report with fixes - changes nothing")
     args = parser.parse_args()
+    if args.diagnose:   # v3.5.33: read-only system check, safe to paste into a bug report (no user / host names)
+        from linux_sysfs_bridge import diagnose, format_diagnose
+        d = diagnose(args.gpu)
+        print(format_diagnose(d))
+        sys.exit(0 if d["ready"] else 1)
     if args.list_gpus:
         from linux_sysfs_bridge import list_amd_gpus
         gpus = list_amd_gpus()
