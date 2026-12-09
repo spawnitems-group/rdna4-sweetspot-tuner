@@ -7,7 +7,7 @@
 - **Values per driver:** switching between AMD drivers this PC already ran restores that driver's own values instead of making them safer every time; only an unknown driver gets the safer values. Opening v3.5.32 updates the Windows-start script by itself.
 - **SpawnItems logo:** title bar, taskbar and Alt+Tab show the SpawnItems logo instead of the Tk feather; all four exes carry it, the three C++ tools now also have version information.
 - **`CREATE_DESKTOP_SHORTCUT.bat`:** one double-click puts "RDNA 4 Sweet-Spot Tuner" on the desktop and in the Start menu – the tuner folder can then live anywhere.
-- **GitLab CI:** unit tests on every push, Windows build for each release tag, code signing via SignPath Foundation prepared (application in progress).
+- **GitLab CI:** unit tests on every push, Windows build for each release tag. Code signing via SignPath Foundation is being set up – this release is still unsigned (SHA-256 + VirusTotal below).
 
 **Also in this release (v3.5.31, not released on its own) – no more driver crashes at boot:**
 - **Cold-boot VRAM reserve:** the AMD driver restores the tuned values itself at boot. A memory clock found on the hot card could blue-screen a cold boot (0x116, seen on the owner's RX 9070 XT at 2793 MHz). Every preset keeps 25 MHz more VRAM reserve: Safest 75, Standard 50, Maximum 25 MHz below the hot edge.

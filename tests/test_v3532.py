@@ -154,8 +154,9 @@ class TestIcon(unittest.TestCase):
 class TestShortcutAndRelease(unittest.TestCase):
     def test_shortcut_file(self):
         s = _read("CREATE_DESKTOP_SHORTCUT.bat", newline="")
-        self.assertIn("\r\n", s)
-        self.assertNotIn("\n", s.replace("\r\n", ""))           # CRLF only - cmd.exe misreads LF-only batch files
+        self.assertIn("*.bat text eol=crlf", _read(".gitattributes"))   # cmd.exe misreads LF-only batch files
+        if "\r\n" in s:                                          # (a checkout without .gitattributes may have LF)
+            self.assertNotIn("\n", s.replace("\r\n", ""))
         self.assertIn("RX9070XT_SweetSpot_Tuner.exe", s)
         self.assertIn("$env:SST_DIR", s)                         # path via environment: apostrophes in folder names are safe
         self.assertIn("GetFolderPath('Desktop')", s)
@@ -163,8 +164,10 @@ class TestShortcutAndRelease(unittest.TestCase):
         self.assertIn("WorkingDirectory", s)
 
     def test_publish_ships_shortcut_ci_and_assets(self):
+        if not os.path.exists(os.path.join(ROOT, "Publish_GitLab.bat")):
+            self.skipTest("Publish_GitLab.bat is a local tool, not part of the public repository")
         p = _read("Publish_GitLab.bat")
-        self.assertIn(".gitlab-ci.yml CREATE_DESKTOP_SHORTCUT.bat", p)
+        self.assertIn(".gitlab-ci.yml .gitattributes CREATE_DESKTOP_SHORTCUT.bat", p)
         self.assertIn("'CREATE_DESKTOP_SHORTCUT.bat'", p)
         self.assertIn("tests assets)", p)
 

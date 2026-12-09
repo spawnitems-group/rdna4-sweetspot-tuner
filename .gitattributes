@@ -1,0 +1,9 @@
+# line endings in the repository: LF; Windows batch files always CRLF (cmd.exe needs it)
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.exe binary
+*.ico binary
+*.png binary
+*.zip binary
