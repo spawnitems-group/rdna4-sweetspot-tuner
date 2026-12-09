@@ -1,0 +1,75 @@
+# RDNA 4 Sweet-Spot Tuner - GitLab CI (v3.5.32)
+#   test    : unit tests on Linux (every push / merge request)
+#   build   : Windows exes + ZIP on GitLab's hosted Windows runner (automatic for version tags, a manual button on other
+#             pipelines - Windows runner minutes are expensive; the ZIP is kept 30 days)
+#   sign    : SignPath (free for open source, certificate "SignPath Foundation") - only for version tags, after approval
+#   release : GitLab release from CI - manual button on version tags (as long as releases are still made by hand with
+#             Publish_GitLab.bat, the release already exists and this job is simply not started)
+# Nothing here needs a password in the repo: SIGNPATH_ORGANIZATION_ID, SIGNPATH_API_TOKEN and SIGNPATH_GITLAB_ACCESS_TOKEN
+# are masked + protected CI/CD variables (Settings -> CI/CD -> Variables).
+
+stages: [test, build, sign, release]
+
+variables:
+  ADLX_REPO: "https://github.com/GPUOpen-LibrariesAndSDKs/ADLX.git"   # AMD ADLX SDK (MIT), fetched at build time
+  ADLX_REF: "main"                                                     # TODO: pin to a release tag / commit
+
+unit_tests:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - python -m py_compile *.py
+    - python -m unittest discover -s tests -v
+
+build_windows:
+  stage: build
+  tags: [saas-windows-medium-amd64]
+  timeout: 45m
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+    - when: manual
+      allow_failure: true
+  script:
+    - git clone --depth 1 --branch $env:ADLX_REF $env:ADLX_REPO ADLX
+    - python -m pip install --quiet "pyinstaller>=6.10,<7"
+    - cmd /c "Build_Windows.bat < NUL"
+    # Build_Windows.bat keeps the old exe when a compile fails (local convenience) - in CI a missing exe must fail the job
+    - foreach ($f in 'RX9070XT_SweetSpot_Tuner.exe','rdna4_adlx_bridge.exe','rdna4_stress.exe','rdna4_aiprobe.exe') { if (-not (Test-Path $f)) { throw "$f was not built" } }
+    - $ver = (Select-String -Path app_ui.py -Pattern '^APP_VERSION = "(v[\d.]+)"').Matches[0].Groups[1].Value
+    - New-Item -ItemType Directory -Force out | Out-Null
+    - Compress-Archive -Path RX9070XT_SweetSpot_Tuner.exe,_internal,rdna4_adlx_bridge.exe,rdna4_stress.exe,rdna4_aiprobe.exe,ai_stress.py,CREATE_DESKTOP_SHORTCUT.bat,README.md,LICENSE -DestinationPath "out\SweetSpot-Tuner-$ver-windows.zip" -Force
+    - Copy-Item "out\SweetSpot-Tuner-$ver-windows.zip" out\package.zip
+  artifacts:
+    paths: [out/package.zip]
+    expire_in: 30 days
+
+# --- signing: enable after SignPath approved the project (remove the leading "#" of the next 9 lines) ---
+#include:
+#  - component: gitlab.com/signpath/components/submit-signing-request@1.0.0
+#    inputs:
+#      organization_id: $SIGNPATH_ORGANIZATION_ID
+#      project_slug: sweetspot-tuner
+#      signing_policy_slug: release-signing
+#      artifact_configuration_slug: windows-zip
+#      gitlab_artifact_job_name: build_windows
+#      gitlab_artifact_path: out/package.zip
+#      output_artifact_path: out/package-signed.zip
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+      when: manual
+  needs: [build_windows]
+  script:
+    - echo "Release $CI_COMMIT_TAG"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: "RDNA 4 Sweet-Spot Tuner $CI_COMMIT_TAG"
+    description: "./RELEASE_NOTES_$CI_COMMIT_TAG.md"
+    assets:
+      links:
+        - name: "SweetSpot-Tuner-$CI_COMMIT_TAG-windows.zip"
+          url: "$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/out/package.zip?job=build_windows"
+          link_type: package

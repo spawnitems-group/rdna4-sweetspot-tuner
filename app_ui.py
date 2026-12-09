@@ -14,7 +14,7 @@ import webbrowser
 from tkinter import messagebox
 
 from autotuner import (BRIDGE_EXE, LOG_FILE, WORK_DIR, SECURE_DIR, atomic_write_json, RDNA4AutoTuner,
-                       detect_radeon_gpu_name, is_admin, list_radeon_gpus, pick_default_gpu)
+                       detect_radeon_gpu_name, is_admin, list_radeon_gpus, pick_default_gpu, refresh_logon_script)
 import ai_pack
 import i18n
 import preflight
@@ -24,7 +24,7 @@ import smart_engine
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.30"
+APP_VERSION = "v3.5.32"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -183,8 +183,15 @@ def apply_titlebar_theme(win, dark=None):
         dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
         if dwm(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val)) != 0:
             dwm(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
-        cap = ctypes.c_int(TITLEBAR_BGR)
-        dwm(hwnd, 35, ctypes.byref(cap), ctypes.sizeof(cap))
+        if isinstance(win, tk.Toplevel):
+            # popups: title bar in the popup's own colours (surface + text + hairline border), so it reads as part of
+            # the dialog like the main window's bar does - not as a separate darker strip (Windows 11; Windows 10 keeps dark mode)
+            for attr, col in ((35, SURFACE), (36, TEXT), (34, LINE)):
+                bgr = ctypes.c_int(int(col[5:7] + col[3:5] + col[1:3], 16))
+                dwm(hwnd, attr, ctypes.byref(bgr), ctypes.sizeof(bgr))
+        else:
+            cap = ctypes.c_int(TITLEBAR_BGR)
+            dwm(hwnd, 35, ctypes.byref(cap), ctypes.sizeof(cap))
     except Exception:
         pass
 
@@ -558,6 +565,30 @@ class SpawnItemsLogo(tk.Canvas):
         self.create_polygon(cx - idx, cy - idy, cx, cy, cx, cy + ir, cx - idx, cy + idy, fill=LOGO_CORE_LEFT, outline="")
 
 
+def _resource(rel):
+    """A file shipped with the program: inside the PyInstaller bundle (_internal) or next to the sources."""
+    for base in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.abspath(__file__)), WORK_DIR):
+        if base and os.path.exists(os.path.join(base, rel)):
+            return os.path.join(base, rel)
+    return None
+
+
+def apply_app_icon(win):
+    """v3.5.32 (owner: "in the taskbar I see a feather"): the SpawnItems logo instead of Tk's default feather - title bar,
+    Alt+Tab and taskbar of the main window and of every dialog (iconbitmap default= / iconphoto default=True)."""
+    try:
+        ico = _resource(os.path.join("assets", "spawnitems.ico"))
+        if os.name == "nt" and ico:
+            win.iconbitmap(default=ico)
+        png = _resource(os.path.join("assets", "spawnitems_256.png"))
+        if png:
+            img = tk.PhotoImage(file=png)
+            win.iconphoto(True, img)
+            win._spawnitems_icon = img                 # keep a reference, Tk drops images without one
+    except Exception:
+        pass
+
+
 def show_startup_banner(root, on_done):
     """Frameless startup banner styled after spawnitems-group.gitlab.io."""
     splash = tk.Toplevel(root)
@@ -667,6 +698,12 @@ class SweetSpotApp:
         self.refresh_status()
         self.show_last_result()
         self.root.after(600, self.show_interrupted_run)
+        if is_admin():   # v3.5.32: bring an older installed Windows-start script up to date (values untouched)
+            def _refresh():
+                msg = refresh_logon_script()
+                if msg:
+                    self.append_log(msg)
+            threading.Thread(target=_refresh, daemon=True).start()
 
     def toggle_theme(self):
         if self.is_running or getattr(self, "ai_busy", False):
@@ -2316,7 +2353,7 @@ class SweetSpotApp:
             subprocess.run(cmd + ["--reset"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
             for task in ("RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"):
                 subprocess.run(["schtasks", "/Delete", "/TN", task, "/F"], capture_output=True, creationflags=CREATE_NO_WINDOW)
-            for fn in ("apply_sweetspot.ps1", "rdna4_adlx_bridge.exe"):      # v3.5.30: admin-only copy of the logon files
+            for fn in ("apply_sweetspot.ps1", "rdna4_adlx_bridge.exe", "rdna4_stress.exe"):      # v3.5.30: admin-only copy of the logon files
                 try:
                     os.remove(os.path.join(SECURE_DIR, fn))
                 except OSError:
@@ -2403,6 +2440,12 @@ class SweetSpotApp:
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        try:   # own taskbar identity -> Windows shows our icon (not python.exe's / Tk's) and groups the windows together
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SpawnItems.RDNA4SweetSpotTuner")
+        except Exception:
+            pass
     root = tk.Tk()
+    apply_app_icon(root)
     SweetSpotApp(root)
     root.mainloop()

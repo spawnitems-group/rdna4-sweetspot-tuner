@@ -26,3 +26,44 @@ open(os.path.join(HERE, "version_info.txt"), "w", encoding="utf-8").write(f"""VS
 )
 """)
 print("version_info.txt", ver)
+
+# v3.5.32: version information + SpawnItems icon for the three C++ tools too (Windows "Details" tab, SmartScreen, and
+# code signing via SignPath needs the product name / version in every signed file). Build_Windows.bat compiles them
+# with rc.exe and links the .res into each exe.
+TOOLS = {
+    "rdna4_adlx_bridge": "RDNA 4 Sweet-Spot Tuner - AMD ADLX bridge (tuning values, telemetry)",
+    "rdna4_stress": "RDNA 4 Sweet-Spot Tuner - GPU stability test engine (Vulkan, counts wrong results)",
+    "rdna4_aiprobe": "RDNA 4 Sweet-Spot Tuner - AI test (AMD hipBLASLt FP16 / FP8 / INT8)",
+}
+vstr = ",".join(str(x) for x in t)
+for name, desc in TOOLS.items():
+    rc = f"""#include <winver.h>
+1 ICON "assets\\spawnitems.ico"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION {vstr}
+PRODUCTVERSION {vstr}
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "SpawnItems"
+      VALUE "FileDescription", "{desc}"
+      VALUE "FileVersion", "{ver}"
+      VALUE "InternalName", "{name}"
+      VALUE "LegalCopyright", "Copyright (c) 2026 SpawnItems - MIT License"
+      VALUE "OriginalFilename", "{name}.exe"
+      VALUE "ProductName", "RDNA 4 Sweet-Spot Tuner"
+      VALUE "ProductVersion", "{ver}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"""
+    open(os.path.join(HERE, name + ".rc"), "w", encoding="utf-8").write(rc)
+print("rc files", ", ".join(TOOLS))

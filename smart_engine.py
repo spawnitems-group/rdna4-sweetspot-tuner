@@ -44,15 +44,19 @@ REQUIRED_PLATFORM_METHODS = (
 # Preset tuning of the engine. Keys match SAFETY_PROFILES ("rock_solid" is shown as "Stable").
 PRESETS = {
     "rock_solid": {"label": "Stable", "screen_s": 12, "confirm_s": 240, "confirm_runs": 2, "uv_guard": 20,
-                   "vram_guard": 50, "vram_fill": 90, "vram_soak_min": 3, "preheat_s": 120, "clock_cap": -100, "cold_boost_s": 20, "ai_s": 120,
+                   "vram_guard": 75, "vram_fill": 90, "vram_soak_min": 3, "preheat_s": 120, "clock_cap": -100, "cold_boost_s": 20, "ai_s": 120,
                    "rounds": 8, "backoff_mv": 6, "refine_step": 2},
     "balanced": {"label": "Standard", "screen_s": 9, "confirm_s": 120, "confirm_runs": 1, "uv_guard": 12,
-                 "vram_guard": 25, "vram_fill": 85, "vram_soak_min": 2, "preheat_s": 90, "clock_cap": -50, "cold_boost_s": 15, "ai_s": 60,
+                 "vram_guard": 50, "vram_fill": 85, "vram_soak_min": 2, "preheat_s": 90, "clock_cap": -50, "cold_boost_s": 15, "ai_s": 60,
                  "rounds": 8, "backoff_mv": 5, "refine_step": 2},
     "aggressive": {"label": "Aggressive", "screen_s": 7, "confirm_s": 60, "confirm_runs": 1, "uv_guard": 5,
-                   "vram_guard": 10, "vram_fill": 80, "vram_soak_min": 1, "preheat_s": 60, "clock_cap": 0, "cold_boost_s": 10, "ai_s": 0,
+                   "vram_guard": 25, "vram_fill": 80, "vram_soak_min": 1, "preheat_s": 60, "clock_cap": 0, "cold_boost_s": 10, "ai_s": 0,
                    "rounds": 6, "backoff_mv": 4, "refine_step": 2},
 }
+# v3.5.31 (owner PC 2026-12-08 20:06: blue screen 0x116 VIDEO_TDR_FAILURE during a COLD boot, before sign-in, at
+# -57 mV / 2793 MHz VRAM; 2768 / 2743 MHz had run for days): the AMD driver restores the tuned values itself at boot,
+# so the memory clock must also hold cold, at idle and through the boot-time clock switches - the tuner can only test
+# it hot. Every preset's VRAM reserve is +25 MHz larger (Stable 75, Standard 50, Aggressive 25 MHz below the hot edge).
 MAX_HOTSPOT_C = 94.0
 # v3.5.27 (Reddit yaagocruuz1, compact RX 9070 XT Reaper / Zero-RPM & FanControl ramp-up): brief 2-3 s spikes
 # at the start of a sudden full-load test happen before fans finish spinning up. Allow a 6 s ramp-up grace window
@@ -1347,8 +1351,15 @@ class SmartEngine:
                 self._soak_no_step = False
             if not self._soak_fail:
                 return uv, vram
-            uv = min(0, uv + 5)
-            self.log(f"    -> wrong results at the final values: core voltage +5 mV -> {uv} mV (memory stays at {vram} MHz)")
+            # v3.5.31 (owner log 2026-12-08 13:30: -62 mV failed here, +5 mV -> -57 mV, and that PC blue-screened at the
+            # next cold boot): a failure at the final values IS the real edge under this combined load. The preset
+            # reserve belongs on top of it, not 5 mV: first failure -> + uv_guard, further failures -> +5 mV each.
+            add = 5 if getattr(self, "_combo_guard_used", False) else max(5, int(self.cfg["uv_guard"]))
+            self._combo_guard_used = True
+            failed = uv
+            uv = min(0, uv + add)
+            self.log(f"    -> wrong results at the final values ({failed} mV is the real edge under this load): core voltage "
+                     f"+{add} mV -> {uv} mV (memory stays at {vram} MHz)")
             if uv == 0:
                 break
         # still failing: the old path – memory steps down; errors even at the factory clock raise the core further
@@ -1664,6 +1675,10 @@ class SmartEngine:
                  + (f", at most {max_loss * 100:.0f} % slower" if max_loss else "")
                  + f" – power limit {', '.join('%+d %%' % p for p in g['pl_grid'])} x max clock "
                  + ", ".join("%+d MHz" % o for o in offs) + "...")
+        # v3.5.32 (owner log 2026-12-08 21:24: the goal grid started right after the hot VRAM soak at 87 °C hotspot and
+        # hit the 94 °C cutoff within 8 s -> fan boost + retry): start the grid from a moderately warm card instead
+        self.p.smart_reset()
+        self.p.smart_cooldown(72.0, 60)
 
         def setp(pct, off):
             if not self.p.smart_set_power(pct):

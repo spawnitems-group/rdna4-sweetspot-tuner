@@ -72,7 +72,8 @@ class TestEngineV3527(unittest.TestCase):
     def test_vram_full_fill_collapse_steps_down_25mhz_and_saves_hang(self):
         with tempfile.TemporaryDirectory() as td:
             p = _MockPlatform()
-            e = smart_engine.SmartEngine(p, td, "balanced", vram_oc=True, base_vram=2500, vram_max_offset=100, gpu_name="RX 9070 XT")
+            # v3.5.31: Standard reserve 50 MHz -> range +125 so the full-fill confirm lands on 2575 again
+            e = smart_engine.SmartEngine(p, td, "balanced", vram_oc=True, base_vram=2500, vram_max_offset=125, gpu_name="RX 9070 XT")
             e.preheat = lambda *_a, **_kw: {"verdict": "pass"}
             e.vram_hot_soak = lambda _c, v: v
 
@@ -173,9 +174,9 @@ class TestEngineV3527(unittest.TestCase):
 
             e_lin.run = fake_run
             final = e_lin.search_vram(core_override=0)
-            # Edge ~1365 minus 25 MHz scaled Stable reserve (NOT 50 MHz!) -> ~1340 MHz
-            self.assertGreaterEqual(final, 1335)
-            self.assertLessEqual(final, 1345)
+            # Edge ~1365 minus the scaled Stable reserve (v3.5.31: 75 MHz -> 38 real MHz, NOT 75) -> ~1327 MHz
+            self.assertGreaterEqual(final, 1320)
+            self.assertLessEqual(final, 1332)
 
     def test_linux_sysfs_fan_boost_save_restore(self):
         with tempfile.TemporaryDirectory() as td:

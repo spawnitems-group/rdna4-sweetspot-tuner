@@ -20,9 +20,20 @@ if not defined VSDIR (
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
 
 :compile_bridge
+rem v3.5.32: version info + SpawnItems icon for the C++ tools (rc files written by make_version_info.py)
+"%PY%" make_version_info.py >nul
+for %%t in (rdna4_adlx_bridge rdna4_stress rdna4_aiprobe) do (
+  del /q %%t.res 2>nul
+  if exist %%t.rc rc.exe /nologo /fo %%t.res %%t.rc >nul 2>&1
+)
+rem without rc.exe the tools are still built, just without icon / version info
+set "RES_BRIDGE=" & set "RES_STRESS=" & set "RES_AIPROBE="
+if exist rdna4_adlx_bridge.res set "RES_BRIDGE=rdna4_adlx_bridge.res"
+if exist rdna4_stress.res set "RES_STRESS=rdna4_stress.res"
+if exist rdna4_aiprobe.res set "RES_AIPROBE=rdna4_aiprobe.res"
 if not exist "ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp" goto stress
 if exist rdna4_adlx_bridge.exe copy /y rdna4_adlx_bridge.exe rdna4_adlx_bridge_old.exe >nul
-cl.exe /nologo /EHsc /O2 /I ".\ADLX" rdna4_adlx_bridge.cpp ".\ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp" ".\ADLX\SDK\Platform\Windows\WinAPIs.cpp" /Fe:rdna4_adlx_bridge.exe
+cl.exe /nologo /EHsc /O2 /I ".\ADLX" rdna4_adlx_bridge.cpp ".\ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp" ".\ADLX\SDK\Platform\Windows\WinAPIs.cpp" %RES_BRIDGE% /Fe:rdna4_adlx_bridge.exe
 if errorlevel 1 (
   echo BRIDGE BUILD FAILED - restoring the previous bridge.
   if exist rdna4_adlx_bridge_old.exe copy /y rdna4_adlx_bridge_old.exe rdna4_adlx_bridge.exe >nul
@@ -33,7 +44,7 @@ if errorlevel 1 (
 :stress
 echo === 2/3 rdna4_stress (Vulkan test engine) ===
 if exist rdna4_stress.exe copy /y rdna4_stress.exe rdna4_stress_old.exe >nul
-cl.exe /nologo /EHsc /O2 /std:c++17 /I ".\third_party\vulkan" rdna4_stress.cpp /Fe:rdna4_stress.exe
+cl.exe /nologo /EHsc /O2 /std:c++17 /I ".\third_party\vulkan" rdna4_stress.cpp %RES_STRESS% /Fe:rdna4_stress.exe
 if errorlevel 1 (
   echo STRESS ENGINE BUILD FAILED - restoring the previous rdna4_stress.exe.
   if exist rdna4_stress_old.exe copy /y rdna4_stress_old.exe rdna4_stress.exe >nul
@@ -47,7 +58,7 @@ echo === 2b rdna4_aiprobe (precise AI test - loads AMD hipBLASLt from ai_pack at
 where cl.exe >nul 2>&1
 if errorlevel 1 goto exe
 if exist rdna4_aiprobe.exe copy /y rdna4_aiprobe.exe rdna4_aiprobe_old.exe >nul
-cl.exe /nologo /EHsc /O2 /MT /std:c++17 rdna4_aiprobe.cpp /Fe:rdna4_aiprobe.exe
+cl.exe /nologo /EHsc /O2 /MT /std:c++17 rdna4_aiprobe.cpp %RES_AIPROBE% /Fe:rdna4_aiprobe.exe
 if errorlevel 1 (
   echo AI PROBE BUILD FAILED - restoring the previous rdna4_aiprobe.exe.
   if exist rdna4_aiprobe_old.exe copy /y rdna4_aiprobe_old.exe rdna4_aiprobe.exe >nul
@@ -64,7 +75,7 @@ rem  - never UPX-packed, version information (company, product, version) inside 
 "%PY%" -m pip show pyinstaller >nul 2>&1 || "%PY%" -m pip install --quiet "pyinstaller>=6.10,<7"
 "%PY%" -m pip show pyinstaller | findstr /b "Version:"
 "%PY%" make_version_info.py
-"%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt --hidden-import ai_python_finder --hidden-import ai_pack --exclude-module PIL --exclude-module numpy --exclude-module setuptools --exclude-module pkg_resources --name RX9070XT_SweetSpot_Tuner app_ui.py
+"%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt --icon assets\spawnitems.ico --add-data "assets;assets" --hidden-import ai_python_finder --hidden-import ai_pack --exclude-module PIL --exclude-module numpy --exclude-module setuptools --exclude-module pkg_resources --name RX9070XT_SweetSpot_Tuner app_ui.py
 if errorlevel 1 (
   echo EXE BUILD FAILED.
   goto done
@@ -75,7 +86,7 @@ copy /y dist\RX9070XT_SweetSpot_Tuner\RX9070XT_SweetSpot_Tuner.exe . >nul
 echo Built RX9070XT_SweetSpot_Tuner.exe + _internal\
 rmdir /s /q build 2>nul
 rmdir /s /q dist 2>nul
-del /q *.spec *.obj rdna4_adlx_bridge_old.exe rdna4_stress_old.exe rdna4_aiprobe_old.exe version_info.txt 2>nul
+del /q *.spec *.obj *.res *.rc rdna4_adlx_bridge_old.exe rdna4_stress_old.exe rdna4_aiprobe_old.exe version_info.txt 2>nul
 
 rem Optional code signing: create sign_config.bat (not in git) that sets SIGN_CMD, e.g. for a Certum certificate.
 rem The certificate names the person ("Open Source Developer, <name>"); /d adds "RDNA 4 Sweet-Spot Tuner (SpawnItems)"

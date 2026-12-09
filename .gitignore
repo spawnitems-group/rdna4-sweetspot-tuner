@@ -43,3 +43,14 @@ sweet_spot_tuner_llm_kontextdatei.md
 ai_python.txt
 ui_settings.json
 *.tmp
+
+# never public: internal notes, AI-assistant context, editor settings, private config (privacy guard)
+*_llm_kontextdatei*.md
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.cursorrules
+.vscode/
+.idea/
+*.local.*
+.env

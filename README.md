@@ -45,9 +45,9 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 ### Presets
 | Stability (app name) | Reserve | Hardening | Meant for |
 |---|---|---|---|
-| **Safest** (Stable) | +20 mV, −50 MHz VRAM, 3 min hot VRAM soak | 2 × 4 min + cold boost (+ AI) | daily gaming and AI – zero errors in every test |
-| **Standard** | +12 mV, −25 MHz VRAM, 2 min hot VRAM soak | 2 min + cold boost (+ AI) | recommended sweet spot |
-| **Maximum** (Aggressive) | +5 mV, −10 MHz VRAM, 2 min hot VRAM soak | 1 min + cold boost | benchmarks – rare instability is possible |
+| **Safest** (Stable) | +20 mV, −75 MHz VRAM, 3 min hot VRAM soak | 2 × 4 min + cold boost (+ AI) | daily gaming and AI – zero errors in every test |
+| **Standard** | +12 mV, −50 MHz VRAM, 2 min hot VRAM soak | 2 min + cold boost (+ AI) | recommended sweet spot |
+| **Maximum** (Aggressive) | +5 mV, −25 MHz VRAM, 2 min hot VRAM soak | 1 min + cold boost | benchmarks – rare instability is possible |
 
 | Goal | Picks the point with … | Power limit tried | Max clock tried | Speed |
 |---|---|---|---|---|
@@ -60,12 +60,16 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 ### After tuning – safety nets
 * Values are re-applied silently at every logon (Windows task / Linux systemd service). Since v3.5.30 the files that run with admin / root rights live in folders only administrators can change: Windows `C:\Program Files\SpawnItems\RDNA4 SweetSpot Tuner\` (script + bridge; your values and `watchdog.log` stay in the tuner folder), Linux `/var/lib/rdna4-sweetspot/` (script, values, `watchdog_linux.log`).
 * **Crash canary:** a crash within 15 s after applying → the next start uses factory values.
-* **Self-healing:** if Windows (event 4101) or Linux (amdgpu reset in the kernel log) reports a driver reset, the next start applies safer values (+10 mV, −15 MHz VRAM) and tells you. Logged in `watchdog.log`.
+* **Self-healing:** if Windows (event 4101, or since v3.5.31 a GPU blue screen 0x116 / 0x117 / 0x141) or Linux (amdgpu reset in the kernel log) reports a driver reset, the next start applies safer values (+10 mV, −15 MHz VRAM) and tells you. Logged in `watchdog.log`.
 * **Reset to factory** removes everything with one click.
 * **Your last result** is shown again when you reopen the app (until you press "Back to factory"). The before/after numbers are measured back to back at the same temperature.
 * A **card profile** remembers your GPU's edge, so the next run (e.g. after a driver update) starts closer and finishes faster.
 * **Dark Mode default + Light Mode toggle (v3.5.25):** Precision dark surface ladder matching `spawnitems-group.gitlab.io` with synced Windows titlebars and instant header toggle (persisted in `ui_settings.json`). Crash markers in `card_profile.json` are now written atomically (`fsync` + `os.replace`) so sudden reboots never corrupt learned limits.
 * **Automatic iGPU skip & Multi-GPU selector (v3.5.26):** Enabled integrated GPUs (e.g. AM5 Ryzen `AMD Radeon(TM) Graphics`) are now automatically ignored when a discrete Radeon card is present, fixing GPU detection, AI-pack setup, driver-version checks and HIP/PyTorch device selection. Systems with **2+ discrete AMD GPUs** get a GPU switcher (header chip + *More options*) synchronized across ADLX, Vulkan (`rdna4_stress`), HIP (`rdna4_aiprobe`), PyTorch (`ai_stress.py`), logon scripts and `card_profile.json` via PCI bus ID. Linux: `--list-gpus` and `--gpu <card|bus:N|slot>`.
+* **Values per driver (v3.5.32, Windows):** switching between AMD drivers the tuner already knows on this PC restores that driver's own values at the next sign-in; only an unknown driver gets the safer values (+15 mV, −25 MHz VRAM) and a message. The Windows-start script updates itself when you open the new version – no re-tuning needed.
+* **Cold-boot check (v3.5.32, Windows):** after tuning, the next start with a **cold** card (hotspot ≤ 50 °C – shut the PC down and let it cool ~10 minutes) runs a ~90 s check at the tuned values right after sign-in: boost trap, load jumps, hot-VRAM pattern, graphics burst. Wrong results or a hang → safer values at once (+10 mV, −25 MHz VRAM) and a message, checked again at the next cold start; 3 failures → factory voltage and memory clock. A pass is shown as a message and stored in `sweetspot_values.json`. Logged in `watchdog.log`.
+* **SpawnItems logo + desktop shortcut (v3.5.32):** the app shows the SpawnItems logo in title bar, taskbar and Alt+Tab (no more Tk feather), all four exes carry it plus version information; `CREATE_DESKTOP_SHORTCUT.bat` makes desktop and Start-menu shortcuts. GitLab CI runs the unit tests on every push and builds the Windows exes for each release tag.
+* **No more driver crashes at boot (v3.5.31):** the AMD driver restores the tuned values itself at boot, before sign-in – a memory clock that only holds hot can then crash the PC (blue screen 0x116). Every preset now keeps 25 MHz more VRAM reserve (Safest 75 / Standard 50 / Maximum 25 MHz below the hot edge), a failed soak at the final values adds the full preset voltage reserve instead of 5 mV, and the sign-in self-healing also reacts to GPU blue screens, not only to driver resets.
 * **Safety & robustness fixes (v3.5.30):** the thermal guard no longer re-uses the last reading of a stalled or exited telemetry stream (falls back to a direct read), the Linux boot service had an ordering cycle (`After=` + `WantedBy=multi-user.target`) that could make systemd skip it, logon task / boot service no longer run files from a user-writable folder, the AI test pack is checked against the SHA-256 list of AMD's wheels (and before every use), state and value files are written crash-safe, the header shows the selected card, and the tests no longer touch your real log / state files. **The native AI test (`rdna4_aiprobe`) now compares every single hipBLASLt result** – before, only the last one of each batch was checked (about 1 in 24 in the 768 phase, ~0.1 % in the 4096 bursts). The stress engine (`rdna4_stress 1.8.5`) uses spec-correct Vulkan barriers.
 * **Persistent 150 ms ADLX Telemetry Stream, High-Boost Engines & Instant Stop Handling (v3.5.29):** Replaced repeated `rdna4_adlx_bridge --status` process spawns with a single zero-spawn persistent `--monitor` telemetry stream (`150 ms` cadence) across Vulkan, OpenGL and AI tests (~0 % CPU overhead, no micro-stutters, captures short 0.45 s boost spikes, `< 0.5 s` hard thermal cutoff); upgraded `rdna4_aiprobe` (30× faster 4096 init, `1.5 s` heavy `4096` bursts every `3 s`, batched `768` matmuls – note: only the last result of each batch was compared, fixed in v3.5.30), `rdna4_stress 1.8.4` (batched `gemm`/`mat`/`trans` + periodic 4096 boost pulses), and `ai_stress.py` (fixed Windows 15.6 ms sleep-idle trap); `ai_edge_probe()` now uses native `rdna4_aiprobe` when installed (saving ~45–90 s of repeated PyTorch imports); filtered idle startup readings out of `pwr_avg` / `_clock_note` with RX 9060 XT-safe relative power scaling; fixed instant clean aborts across `selfcheck`, `ai_precheck`, `preheat`, `cooldown_gate`, `search_vram`, and `search_power`, plus the `gemmsmall` self-check exclusion typo.
 * **Full-Boost AI Pre-Check, 0-Cycle Fix & UI/UX Hardening (v3.5.28):** `ai_stress.py` now starts its timer after PyTorch/VRAM setup and guarantees ≥ 1 complete cycle (no more `0 cycles` on short pre-checks); `rdna4_aiprobe` starts its loop timer after init and batches `768×768` matmuls alongside `0.35 s` `4096×4096` bursts so the GPU boosts cleanly (verified live on RX 9070 XT: `3032 MHz` / `31,897` runs in 8 s vs `1689 MHz` / `1,657` previously) with `0.5 s` AI telemetry polling and accurate WMMA power-limit clock notes; **UI/UX & Safety:** safe window-close confirmation during active runs, fixed Dark-Mode Stop hover contrast, full keyboard navigation on all segmented controls, centered popups, `select_power()` ETA sync, `Only tune the memory` auto-enables VRAM OC, race-free AI popup status, Linux `Ctrl+C` GPU/fan reset + `fsync` boot canary, suppressed CMD flashes in `ai_python_finder.py`, and 100 % synced translations across all 9 languages (290 keys, 0 dead / 0 missing).
@@ -90,7 +94,7 @@ Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz
 
 ## Quick start (Windows)
 1. Download the release ZIP from **Releases** and extract the whole folder (keep `_internal`, `rdna4_stress.exe` and `rdna4_adlx_bridge.exe` next to the tuner). Compare the checksums with `SHA256SUMS.txt` in the release; every release links a VirusTotal scan.
-2. Run `RX9070XT_SweetSpot_Tuner.exe` **as administrator**.
+2. Double-click **`CREATE_DESKTOP_SHORTCUT.bat`** once (v3.5.32): it puts "RDNA 4 Sweet-Spot Tuner" with the SpawnItems logo on your desktop and in the Start menu. From then on start the tuner there – the folder itself can live anywhere (if you move it later, run the file again and re-run the tuner once). Or run `RX9070XT_SweetSpot_Tuner.exe` directly; Windows asks for **administrator** rights either way.
 3. Choose **Goal** and **Stability**, click **Start tuning**. Stable takes about 20 minutes, Standard about 12, Aggressive about 9. The progress bar is time-planned and runs smoothly to 100 %.
 
 ## Quick start (Linux) – experimental
@@ -120,6 +124,20 @@ Needs `amdgpu.ppfeaturemask=0xffffffff`. Options: `--list-gpus`, `--gpu <card|bu
 | `preflight.py` | finds and closes interfering programs |
 | `rdna4_adlx_bridge.cpp` / `linux_sysfs_bridge.py` | driver access (AMD ADLX / amdgpu sysfs) |
 | `ai_stress.py` | optional AI soak (ROCm + PyTorch) |
-| `sweet_spot_tuner_llm_kontextdatei.md` | full technical context for contributors and AI assistants |
+| `CREATE_DESKTOP_SHORTCUT.bat` | desktop + Start-menu shortcut with the logo |
+| `assets/` | SpawnItems logo (`spawnitems.ico`, `spawnitems_256.png`) |
+| `.gitlab-ci.yml` | CI: unit tests, Windows build, (prepared) code signing |
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+* The Windows files of every release (`RX9070XT_SweetSpot_Tuner.exe`, `rdna4_adlx_bridge.exe`, `rdna4_stress.exe`, `rdna4_aiprobe.exe`) are built from this repository by GitLab CI and signed only after a manual approval. *Status (v3.5.32): the application to SignPath Foundation is in progress – until it is approved, releases are unsigned and come with SHA-256 checksums and a VirusTotal link.*
+* Committers and reviewers: members of the [spawnitems-group](https://gitlab.com/spawnitems-group) GitLab group.
+* Approvers: the project owner.
+
+### Privacy policy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. The only network access is the optional AI test download (AMD's ROCm wheels from `repo.amd.com`), started by the user with "Set up AI test".
 
 Full release notes: [CHANGELOG.md](CHANGELOG.md).
