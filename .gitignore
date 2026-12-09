@@ -58,3 +58,8 @@ GEMINI.md
 # v3.5.33: stability reports stay on this PC
 stability_reports/
 .ruff_cache/
+
+# never public: API keys / tokens (Release_OneClick keeps them encrypted outside the project folder)
+*Token*.txt
+*token*.txt
+keys.dat

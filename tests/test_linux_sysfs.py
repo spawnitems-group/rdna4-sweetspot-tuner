@@ -14,6 +14,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
 import linux_sysfs_bridge as lb  # noqa: E402
 
+# The fake /sys tree needs Linux file names ("0000:03:00.0", "pci0000:00" - ":" is not allowed on Windows) and
+# symlinks. The Linux CI runs all of these tests; on Windows (local test run, Release_OneClick) they are skipped.
+if os.name == "nt":
+    raise unittest.SkipTest("Linux sysfs tests need Linux file names and symlinks (run in the Linux CI)")
+
 RDNA4_OD = """OD_SCLK_OFFSET:
 0Mhz
 OD_MCLK:
