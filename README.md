@@ -132,7 +132,7 @@ Needs `amdgpu.ppfeaturemask=0xffffffff`. Options: `--list-gpus`, `--gpu <card|bu
 
 Planned: free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
-* The Windows files of every release (`RX9070XT_SweetSpot_Tuner.exe`, `rdna4_adlx_bridge.exe`, `rdna4_stress.exe`, `rdna4_aiprobe.exe`) are built from this repository by GitLab CI and signed only after a manual approval. *Status: being set up – the application to SignPath Foundation is still to be submitted. Until it is approved, releases are unsigned and come with SHA-256 checksums and a VirusTotal link.*
+* The Windows files of every release (`RX9070XT_SweetSpot_Tuner.exe`, `rdna4_adlx_bridge.exe`, `rdna4_stress.exe`, `rdna4_aiprobe.exe`) are built from this repository by GitLab CI and signed only after a manual approval. *Status: applied for at SignPath Foundation on 2026-12-09, waiting for approval. Until it is approved, releases are unsigned and come with SHA-256 checksums and a VirusTotal link.*
 * Committers and reviewers: members of the [spawnitems-group](https://gitlab.com/spawnitems-group) GitLab group.
 * Approvers: the project owner.
 
