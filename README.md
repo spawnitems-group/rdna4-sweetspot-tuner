@@ -20,7 +20,7 @@ Everything below is the technical detail.
 
 ---
 
-## How it finds stable values (v3.5.30)
+## How it finds stable values (v3.5.34)
 
 Most tuners wait for a crash. This one **counts wrong results**. Its own test engine `rdna4_stress` (Vulkan, ships with the tuner) computes things whose result is known bit for bit and checks every result on a different part of the GPU. The first wrong bit marks the edge – usually seconds after a value becomes unstable, long before a game would crash.
 
@@ -29,6 +29,8 @@ The tests cover what crashes games and AI apps:
 | Test | What it catches |
 |---|---|
 | **Boost trap** | light load lets the GPU jump to its highest clock (3.4+ GHz) – menus and cutscenes crash exactly there |
+| **Variable-load sweep (`varload`)** | OCCT-style 15–100 % stepped graphics + compute ramp across mid-curve V/F boost bins, bit-verified |
+| **Deep idle jump (`idlejump`)** | true 0.7–2.0 s idle P-state drops followed by a light menu frame and sudden heavy burst (Alt-Tab / UE5 menus) |
 | **Load jumps + shader-compile stutter** | idle → full load in < 1 ms, many tiny jobs with micro pauses (Unreal Engine style) |
 | **Resonance sweep** | load switched on/off 5–500 times per second; the power delivery droops most at its resonance |
 | **Graphics pipeline (games)** | an "explosion" of textured, blended particles rendered twice and compared bit by bit – light frames at high clock, then sudden heavy frames, like a game scene |
@@ -70,6 +72,7 @@ Every phase is tested **hot** – before *and during* the tests: before the volt
 Author's RX 9070 XT (v3.5.12, Standard, AI soak on): **Max FPS** picked +200 MHz → +2.4 % speed in the mixed load (−58 mV, 2793 MHz); **Quiet & cool** picked −30 % / −300 MHz → **266 → 177 W (−33 %) at −4.9 % compute**, +43 % efficiency (same temperature, back to back). Real numbers depend on the card and the game.
 
 ### After tuning – safety nets
+* **ADLX crash-free legacy mode, OCCT-style `varload` + `idlejump`, clock-stretching check & Linux cold-boot parity (v3.5.34):** fixed an `amdadlx64.dll` access violation (`0xC0000005` / heap corruption) on mixed/older AMD drivers by re-execing `--adlx-legacy` cleanly instead of reloading the DLL in-process, with bridge retry and honest range-rejection vs. crash detection; `rdna4_stress 1.8.6` adds `varload` (15–100 % V/F curve sweep) and `idlejump` (deep idle → menu/heavy wake-up, integrated into hardening, stability check, and cold-boot checks); same-temperature A/B comparison flags silent GPU clock stretching; the Windows logon script verifies every bridge call (`Invoke-Bridge`), skips the cold-boot check if a game already holds > 1.5 GB VRAM, and applies targeted core-only healing when VRAM patterns are clean; Linux systemd persistence now includes the same cold-boot check; pre-flight also flags `llama-server`, `koboldcpp`, `FanControl`, and `HWiNFO`.
 * **Help in the app, Linux self-check, cleaner code (v3.5.33):** a **? Help** button (and F1) with the 3-step quick start – shown once on the very first start – plus links to the [short guide](docs/QUICKSTART.md) and [problems & answers](docs/FAQ.md). Linux: `python3 autotuner_linux.py --diagnose` checks driver, OverDrive (`ppfeaturemask`), sensors, power / fan control, test engine and Vulkan without changing anything, and names the fix for every problem (no user or host names – safe to paste). The search engine is split into focused modules (`engine_*.py`), Windows and Linux share one copy of the OpenGL shaders, and GitLab CI now runs a code check (ruff), the tests on Python 3.10–3.13, 18 Linux bridge tests against a simulated amdgpu sysfs and a full simulated tuning run for every preset.
 * Values are re-applied silently at every logon (Windows task / Linux systemd service). Since v3.5.30 the files that run with admin / root rights live in folders only administrators can change: Windows `C:\Program Files\SpawnItems\RDNA4 SweetSpot Tuner\` (script + bridge; your values and `watchdog.log` stay in the tuner folder), Linux `/var/lib/rdna4-sweetspot/` (script, values, `watchdog_linux.log`).
 * **Crash canary:** a crash within 15 s after applying → the next start uses factory values.

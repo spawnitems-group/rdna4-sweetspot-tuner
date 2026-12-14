@@ -76,7 +76,7 @@ def stage_estimates(cfg, vram_oc, power_mode):
             "vram": (c["preheat_s"] * 0.6 + 13 * (VRAM_STEP_S + o) + 2 * (20 + o) + c["vram_soak_min"] * 64) if vram_oc else 0,
             "power": (20 + 10 * (2 * 6 + 3)) if power_mode == "auto" else 0,    # v3.5.12 goal optimizer: ~8 grid + 2 refine points
             "refine": 5 * (c["screen_s"] + o) + 3 * c["screen_s"] + o + (25 if c["ai_s"] else 0),
-            "harden": c["preheat_s"] * 0.3 + c["confirm_runs"] * (c["confirm_s"] + 5) + 15 + c["cold_boost_s"] + o + (c["ai_s"] + 10 + 40 if c["ai_s"] else 0)}   # + AI probe (15-60 s)
+            "harden": c["preheat_s"] * 0.3 + c["confirm_runs"] * (c["confirm_s"] + 5) + 15 + c["cold_boost_s"] + 12 + o + (c["ai_s"] + 10 + 40 if c["ai_s"] else 0)}   # + idlejump + AI probe (15-60 s)
 
 
 def estimate_seconds(safety_mode, vram_oc=True, power_mode="off"):

@@ -119,6 +119,14 @@ class EngineHardenMixin:
                 if r["verdict"] != "pass":
                     verdict, why = r["verdict"], self.short(r)
             if verdict == "pass":
+                # v3.5.34: deep idle -> menu/heavy load jump while the card is cool (catches low-P-state / Alt-Tab crashes)
+                ij_s = {"rock_solid": 15, "balanced": 12, "aggressive": 8}.get(self.mode, 12)
+                r_ij = self.run("idlejump", ij_s, hot=False)
+                if r_ij["verdict"] != "unusable":
+                    self.log(f"    -> idle jump: {self.short(r_ij)}")
+                    if r_ij["verdict"] != "pass":
+                        verdict, why = r_ij["verdict"], "idlejump: " + self.short(r_ij)
+            if verdict == "pass":
                 self.log(f"[OK] Hardening round {rnd} passed – zero errors under every load pattern.")
                 return uv, vram
             if verdict == "thermal":

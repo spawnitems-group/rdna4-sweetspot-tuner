@@ -59,7 +59,17 @@ class EngineVoltageMixin:
 
     def screen(self, uv, mult=1.0, cool_retry=True):
         if not self.apply(uv):
-            return {"verdict": "rejected", "note": "voltage rejected by the driver (below its minimum)"}
+            # v3.5.34: distinguish a real driver range rejection ("below driver minimum") from a transient bridge
+            # failure / crash (log 2026-12-12 17:21:05: ADLX crash at -106 mV was mislabeled as driver minimum!).
+            if getattr(self.p, "last_apply_rejected", True):
+                return {"verdict": "rejected", "note": "voltage rejected by the driver (below its minimum)"}
+            err = getattr(self.p, "last_apply_error", "bridge error")
+            self.log(f"    -> {uv} mV: driver bridge error ({err}) – resetting and retrying once...")
+            self.p.smart_reset()
+            if not self.apply(uv):
+                if getattr(self.p, "last_apply_rejected", False):
+                    return {"verdict": "rejected", "note": "voltage rejected by the driver (below its minimum)"}
+                return {"verdict": "crash", "note": f"driver bridge error: {getattr(self.p, 'last_apply_error', err)}"}
         time.sleep(0.4)
         r = self.run("screen", self.cfg["screen_s"] * mult)
         if r["verdict"] == "thermal" and cool_retry and not self.stopped():
@@ -208,6 +218,7 @@ class EngineVoltageMixin:
             return self._check_fail("preheat (game load)", pr, 0)
         plan = [("screen", "mixed screen (boost, load jumps, AI cycles, RT)", max(20, self.cfg["screen_s"] * 3), []),
                 ("suite", "full suite (all engines)", 120, []),
+                ("varload", "variable load sweep (15-100 % V/F curve)", 30, []),
                 ("vram", "graphics memory (near-full)", 60, ["--fill", self.cfg["vram_fill"]]),
                 ("gfxburst", "game load with frame-time spikes", 30, []),
                 ("ai", "AI probe (hipBLASLt FP16/FP8/INT8 / PyTorch)", 30, None)]
@@ -269,6 +280,12 @@ class EngineVoltageMixin:
         self.log(f"    cold boost (idle -> light load, highest clock): {self.short(r)}")
         if r["verdict"] not in ("pass", "thermal"):
             return self._check_fail("cold boost", r, rounds)
+        r_ij = self.run("idlejump", min(18, max(10, self.cfg["cold_boost_s"])), hot=False)
+        if r_ij["verdict"] != "unusable":
+            tally("deep idle -> load jump (Alt-Tab / menus)", r_ij)
+            self.log(f"    deep idle -> load jump (Alt-Tab / menus): {self.short(r_ij)}")
+            if r_ij["verdict"] not in ("pass", "thermal"):
+                return self._check_fail("idlejump", r_ij, rounds)
         return {"ok": True, "why": "", "rounds": rounds, "hot_max": round(max(hot or [0]))}
 
     def _check_fail(self, name, r, rounds, text=""):

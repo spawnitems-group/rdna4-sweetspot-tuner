@@ -41,6 +41,13 @@ KNOWN = {
     "ollama": "Ollama – AI model can occupy VRAM",
     "ollama app": "Ollama – AI model can occupy VRAM",
     "lm studio": "LM Studio – AI model occupies VRAM",
+    "llama-server": "llama.cpp server – AI model occupies VRAM and compute",
+    "llama-cli": "llama.cpp – AI model occupies VRAM and compute",
+    "koboldcpp": "KoboldCpp – AI model occupies VRAM",
+    "koboldcpp_rocm": "KoboldCpp (ROCm) – AI model occupies VRAM",
+    "fancontrol": "FanControl – concurrent ADLX sensor/fan polling",
+    "hwinfo64": "HWiNFO64 – concurrent ADLX sensor polling",
+    "hwinfo32": "HWiNFO32 – concurrent ADLX sensor polling",
     "blender": "Blender – may render on the GPU",
 }
 NEVER = {"system", "idle", "dwm", "explorer", "csrss", "winlogon", "services", "lsass", "svchost", "smss", "wininit",

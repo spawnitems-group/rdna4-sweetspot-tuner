@@ -137,8 +137,10 @@ class TestValidateTally(unittest.TestCase):
             self.assertTrue(res["ok"])
             t = e.check_tests
             self.assertEqual(set(t), {"mixed screen (boost, load jumps, AI cycles, RT)", "full suite (all engines)",
+                                      "variable load sweep (15-100 % V/F curve)",
                                       "graphics memory (near-full)", "game load with frame-time spikes",
-                                      "cold boost (idle -> light load, highest clock)"})
+                                      "cold boost (idle -> light load, highest clock)",
+                                      "deep idle -> load jump (Alt-Tab / menus)"})
             self.assertTrue(all(v["runs"] == v["passed"] and v["errors"] == 0 for v in t.values()))
             self.assertEqual(t["graphics memory (near-full)"]["gbps_max"], 641.5)
             self.assertEqual(t["full suite (all engines)"]["pwr_max"], 300)

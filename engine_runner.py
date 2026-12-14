@@ -84,7 +84,7 @@ class EngineRunnerMixin:
         if not self.rt_ok:
             args.append("--no-rt")
         args += self.mat_args
-        if hot and test not in ("boost", "info"):        # v3.5.8: heat DURING the test, not only before (rdna4_stress --hot)
+        if hot and test not in ("boost", "idlejump", "info"):        # v3.5.8 / v3.5.34: heat DURING the test, never during boost/idlejump/info
             args.append("--hot")
         args += [str(a) for a in (extra or [])]
         flags = 0x08000000 if os.name == "nt" else 0      # CREATE_NO_WINDOW

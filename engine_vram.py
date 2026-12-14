@@ -112,7 +112,11 @@ class EngineVramMixin:
         if "--no-mat" in self.mat_args:
             return []
         if not self.apply(uv):
-            return []
+            # v3.5.34: never treat a failed apply as "clean" (would skip all FP16 matrix tests silently)
+            self.p.smart_reset()
+            if not self.apply(uv):
+                self.log(f"    -> FP16 matrix pack could not apply {uv} mV – treating step as unsafe.")
+                return ["apply_failed"]
         tests = [("aicycle", 20), ("mat", 4), ("matjump", 4)]
         if "--no-gemm" not in self.mat_args:
             tests += [("gemm", 4), ("gemmfull", 4)]
@@ -191,8 +195,16 @@ class EngineVramMixin:
             self.log(f"VRAM {f} MHz: {'[OK] ' if r['verdict'] == 'pass' else '[X] '}{self.short(r)}"
                      + (" – in the graphics load at this memory clock (core voltage x memory clock)" if gfx_only else ""))
             if gfx_only:
+                before_core = core
                 r, core = self.gfx_core_retry(r, core, f, VRAM_STEP_S, 50)
                 bw = r.get("vram_gbps", 0)
+                # v3.5.34 (owner log 2026-12-12 17:14 -> 20:03 cold-boot fail): if gfx-only errors hit again after the
+                # core-raise budget was spent, core is sitting right on the failing cliff – add +4 mV margin to vram_core_min.
+                if r["verdict"] == "fail" and self.gfx_only(r) and core == before_core and core < 0:
+                    safe_c = min(0, core + 4)
+                    self.vram_core_min = max(getattr(self, "vram_core_min", -999), safe_c)
+                    self.log(f"    -> core-raise budget reached at {core} mV (graphics load unstable at {f} MHz): "
+                             f"keeping core floor >= {safe_c} mV for combined stability.")
             if r["verdict"] == "aborted" or self.stopped():
                 return good
             if self.vram_hard_edge(f, r, good):
@@ -309,11 +321,12 @@ class EngineVramMixin:
         Any wrong word, driver reset or a bandwidth drop > VRAM_SOAK_DROP_PCT against the first minute (GDDR6 error-
         correction retries when the memory is hot) -> 25 MHz lower and the soak starts again. Goal: zero errors."""
         n = int(self.cfg.get("vram_soak_min", 1))
+        blocks = n + 1 if n == 1 else n           # v3.5.34: log the actual number of 1-min blocks (always >= 2)
         while not self.stopped():
             self.apply(core, vram)
-            self.log(f"Hot VRAM soak: {n} x 1 min at {vram} MHz, {self.cfg['vram_fill']} % fill, card kept hot...")
+            self.log(f"Hot VRAM soak: {blocks} x 1 min at {vram} MHz, {self.cfg['vram_fill']} % fill, card kept hot...")
             bws, why, collapsed = [], "", False
-            for k in range(n + 1 if n == 1 else n):     # at least 2 blocks so a drop is measurable
+            for k in range(blocks):
                 r = self.run("vram", 60, ["--fill", self.cfg["vram_fill"]])
                 if r["verdict"] == "aborted" or self.stopped():
                     return vram

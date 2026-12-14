@@ -18,18 +18,74 @@ ADLXHelper g_ADLXHelp;
 
 void PrintUsage() {
     std::cout << "Usage:\n"
-              << "  rdna4_adlx_bridge.exe --list-gpus\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <unique_id|bus:N|idx:N>] --status\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-uv <offset_mv>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-vram <freq_mhz> <fast_timing_0_or_1>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-power <limit_percent>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-fan\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-limits\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --monitor <seconds> [interval_ms]\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --get-clock\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --set-clock <max_frequency_value>\n"
-              << "  rdna4_adlx_bridge.exe [--gpu <id>] --reset\n";
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] --list-gpus\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <unique_id|bus:N|idx:N>] --status\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --set-uv <offset_mv>\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --set-vram <freq_mhz> <fast_timing_0_or_1>\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --set-power <limit_percent>\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --get-fan\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --set-fan <zero_rpm_0_or_1> <temp:speed,temp:speed,...>\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --get-limits\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --monitor <seconds> [interval_ms]\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --get-clock\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --set-clock <max_frequency_value>\n"
+              << "  rdna4_adlx_bridge.exe [--adlx-legacy] [--gpu <id>] --reset\n";
+}
+
+static bool ParseIntSafe(const char* s, int& out) {
+    if (!s || !*s) return false;
+    try {
+        size_t pos = 0;
+        std::string str(s);
+        int v = std::stoi(str, &pos);
+        if (pos != str.size()) return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// v3.5.34: Never unload & re-initialize amdadlx64.dll in the same process (FreeLibrary + reload crashes
+// amdadlx64.dll with 0xC0000005 / 0xC0000374 heap corruption on mixed/legacy AMD drivers like 32.0.31044).
+// Instead, re-exec a clean child instance of self with --adlx-legacy inheriting stdout/stderr.
+static int ReexecLegacy(int argc, char* argv[]) {
+    wchar_t exePath[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return -1;
+    std::wstring cmd = L"\"";
+    cmd += exePath;
+    cmd += L"\" --adlx-legacy";
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--adlx-legacy") continue;
+        std::string a(argv[i]);
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, a.c_str(), (int)a.size(), nullptr, 0);
+        std::wstring wa(wlen, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, a.c_str(), (int)a.size(), &wa[0], wlen);
+        cmd += L" \"";
+        for (wchar_t c : wa) {
+            if (c == L'"') cmd += L"\\\"";
+            else cmd += c;
+        }
+        cmd += L"\"";
+    }
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    if (!CreateProcessW(exePath, buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD childCode = 1;
+    GetExitCodeProcess(pi.hProcess, &childCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)childCode;
 }
 
 static const char* GpuTypeName(ADLX_GPU_TYPE t) {
@@ -59,10 +115,25 @@ int main(int argc, char* argv[]) {
     }
 
     std::string gpuSpec;
+    bool forceLegacy = false;
+    {
+        char envBuf[16] = {};
+        if (GetEnvironmentVariableA("RDNA4_ADLX_LEGACY", envBuf, sizeof(envBuf)) > 0 && std::string(envBuf) == "1") {
+            forceLegacy = true;
+        }
+    }
     int argBase = 1;
-    if (argc >= 3 && std::string(argv[1]) == "--gpu") {
-        gpuSpec = argv[2];
-        argBase = 3;
+    while (argBase < argc) {
+        std::string a = argv[argBase];
+        if (a == "--adlx-legacy") {
+            forceLegacy = true;
+            argBase += 1;
+        } else if (a == "--gpu" && argBase + 1 < argc) {
+            gpuSpec = argv[argBase + 1];
+            argBase += 2;
+        } else {
+            break;
+        }
     }
     if (argBase >= argc) {
         PrintUsage();
@@ -72,33 +143,32 @@ int main(int argc, char* argv[]) {
     char** cmdArgv = argv + argBase;
     std::string cmd = cmdArgv[0];
 
-    ADLX_RESULT res = g_ADLXHelp.Initialize();
-    // v3.5.30: some drivers (older or non-standard packages, e.g. 32.0.31044 installed for AI/VRAM reasons) make the
-    // normal init fail or list no GPU. ADLX then only sees the card in its legacy-driver mode - try that before giving up.
     auto gpuCount = []() -> adlx_uint {
         IADLXSystem* s = g_ADLXHelp.GetSystemServices();
         if (s == nullptr) return 0;
-        IADLXGPUListPtr l;                       // released at the end of this lambda, before any Terminate()
+        IADLXGPUListPtr l;
         if (ADLX_FAILED(s->GetGPUs(&l)) || l == nullptr) return 0;
         return l->Size();
     };
-    bool legacyInit = false;
-    if (ADLX_FAILED(res) || gpuCount() == 0) {
-        ADLX_RESULT first = res;
-        if (ADLX_SUCCEEDED(res)) g_ADLXHelp.Terminate();
-        ADLX_RESULT r2 = g_ADLXHelp.InitializeWithIncompatibleDriver();
-        if (ADLX_SUCCEEDED(r2) && gpuCount() > 0) {
-            res = r2; legacyInit = true;
-        } else {
-            if (ADLX_SUCCEEDED(r2)) g_ADLXHelp.Terminate();
-            res = g_ADLXHelp.Initialize();       // back to normal mode for the error path below
-            if (ADLX_FAILED(res)) {
-                std::cout << "{\"error\": \"ADLX initialization failed on this driver (normal: " << first << ", legacy-driver mode: " << r2
-                          << ") - the installed AMD driver has no usable ADLX\", \"code\": " << res << "}" << std::endl;
-                std::cout.flush();
-                TerminateProcess(GetCurrentProcess(), 1);
-            }
+    bool legacyInit = forceLegacy;
+    ADLX_RESULT res = forceLegacy ? g_ADLXHelp.InitializeWithIncompatibleDriver() : g_ADLXHelp.Initialize();
+    // v3.5.34: If normal init fails or lists 0 GPUs on an older/AI AMD driver, re-exec a clean child process
+    // with --adlx-legacy rather than calling Terminate() + InitializeWithIncompatibleDriver() in-process
+    // (unloading & reloading amdadlx64.dll in the same process crashes with 0xC0000005 / 0xC0000374).
+    if (!forceLegacy && (ADLX_FAILED(res) || gpuCount() == 0)) {
+        int childRc = ReexecLegacy(argc, argv);
+        if (childRc >= 0) {
+            std::cout.flush();
+            std::cerr.flush();
+            TerminateProcess(GetCurrentProcess(), (UINT)childRc);
         }
+    }
+    if (ADLX_FAILED(res)) {
+        std::cout << "{\"error\": \"ADLX initialization failed on this driver (mode: "
+                  << (legacyInit ? "legacy" : "normal") << ", code: " << res
+                  << ") - the installed AMD driver has no usable ADLX\", \"code\": " << res << "}" << std::endl;
+        std::cout.flush();
+        TerminateProcess(GetCurrentProcess(), 1);
     }
 
     int exitCode = 0;
@@ -276,7 +346,8 @@ int main(int argc, char* argv[]) {
                             double finalPower = (tbpW > powerW) ? tbpW : powerW;
                             double finalHotspot = (hotspot > 5.0) ? hotspot : edgeTemp;
 
-                            std::cout << "{\"status\": \"ok\", \"gpu_name\": \"" << gpuName << "\""
+                            std::cout << "{\"status\": \"ok\", \"adlx_legacy_mode\": " << (legacyInit ? "true" : "false")
+                                      << ", \"gpu_name\": \"" << gpuName << "\""
                                       << ", \"unique_id\": " << gpuUid
                                       << ", \"pci_bus\": " << gpuBus
                                       << ", \"temp_c\": " << edgeTemp
@@ -296,7 +367,11 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 else if (cmd == "--set-uv" && (cmdArgc == 2 || (cmdArgc == 3 && std::string(cmdArgv[2]) == "--legacy-abs"))) {
-                    int uvOffset = std::stoi(cmdArgv[1]);
+                    int uvOffset = 0;
+                    if (!ParseIntSafe(cmdArgv[1], uvOffset)) {
+                        std::cout << "{\"error\": \"Invalid voltage argument\"}" << std::endl;
+                        exitCode = 1;
+                    } else {
                     bool legacyAbs = (cmdArgc == 3 && std::string(cmdArgv[2]) == "--legacy-abs");
                     IADLXInterfacePtr manualGfxIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &manualGfxIfc)) && manualGfxIfc != nullptr) {
@@ -344,10 +419,15 @@ int main(int argc, char* argv[]) {
                         std::cout << "{\"error\": \"GetManualGFXTuning failed on " << gpuName << "\"}" << std::endl;
                         exitCode = 1;
                     }
+                    }
                 }
                 else if (cmd == "--set-vram" && cmdArgc == 3) {
-                    int vramFreq = std::stoi(cmdArgv[1]);
-                    bool fastTiming = (std::stoi(cmdArgv[2]) == 1);
+                    int vramFreq = 0, ftInt = 0;
+                    if (!ParseIntSafe(cmdArgv[1], vramFreq) || !ParseIntSafe(cmdArgv[2], ftInt)) {
+                        std::cout << "{\"error\": \"Invalid VRAM arguments\"}" << std::endl;
+                        exitCode = 1;
+                    } else {
+                    bool fastTiming = (ftInt == 1);
 
                     IADLXInterfacePtr manualVramIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualVRAMTuning(gpu, &manualVramIfc)) && manualVramIfc != nullptr) {
@@ -377,9 +457,14 @@ int main(int argc, char* argv[]) {
                         std::cout << "{\"error\": \"GetManualVRAMTuning failed on " << gpuName << "\"}" << std::endl;
                         exitCode = 1;
                     }
+                    }
                 }
                 else if (cmd == "--set-power" && cmdArgc == 2) {
-                    int powerPct = std::stoi(cmdArgv[1]);
+                    int powerPct = 0;
+                    if (!ParseIntSafe(cmdArgv[1], powerPct)) {
+                        std::cout << "{\"error\": \"Invalid power limit argument\"}" << std::endl;
+                        exitCode = 1;
+                    } else {
                     IADLXInterfacePtr manualPowerIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualPowerTuning(gpu, &manualPowerIfc)) && manualPowerIfc != nullptr) {
                         IADLXManualPowerTuningPtr manualPower(manualPowerIfc);
@@ -406,6 +491,7 @@ int main(int argc, char* argv[]) {
                     } else {
                         std::cout << "{\"error\": \"GetManualPowerTuning failed on " << gpuName << "\"}" << std::endl;
                         exitCode = 1;
+                    }
                     }
                 }
                 else if (cmd == "--get-fan" || (cmd == "--set-fan" && cmdArgc == 3)) {
@@ -441,7 +527,10 @@ int main(int argc, char* argv[]) {
                                     std::string item = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
                                     size_t colon = item.find(':');
                                     if (colon != std::string::npos) {
-                                        pts.push_back(std::make_pair(std::stoi(item.substr(0, colon)), std::stoi(item.substr(colon + 1))));
+                                        int ptT = 0, ptS = 0;
+                                        if (ParseIntSafe(item.substr(0, colon).c_str(), ptT) && ParseIntSafe(item.substr(colon + 1).c_str(), ptS)) {
+                                            pts.push_back(std::make_pair(ptT, ptS));
+                                        }
                                     }
                                     if (comma == std::string::npos) break;
                                     pos = comma + 1;
@@ -462,7 +551,8 @@ int main(int argc, char* argv[]) {
                                     res = manualFan->IsValidFanTuningStates(states, &errorIndex);
                                     if (ADLX_SUCCEEDED(res)) res = manualFan->SetFanTuningStates(states);
                                     if (ADLX_SUCCEEDED(res)) {
-                                        if (zeroSupported) manualFan->SetZeroRPMState(std::stoi(cmdArgv[1]) == 1);
+                                        int zr = 0;
+                                        if (zeroSupported && ParseIntSafe(cmdArgv[1], zr)) manualFan->SetZeroRPMState(zr == 1);
                                         std::cout << "{\"status\": \"ok\", \"fan_points\": " << count << "}" << std::endl;
                                     } else {
                                         std::cout << "{\"error\": \"Fan curve rejected by driver\", \"code\": " << res
@@ -532,8 +622,11 @@ int main(int argc, char* argv[]) {
                                           << ", \"step\": " << r.step << ", \"current\": " << cur
                                           << ", \"default\": " << (hasDef ? def : cur) << ", \"has_default\": " << (hasDef ? "true" : "false") << "}" << std::endl;
                             } else {
-                                int v = std::stoi(cmdArgv[1]);
-                                if (v < r.minValue || v > r.maxValue) {
+                                int v = 0;
+                                if (!ParseIntSafe(cmdArgv[1], v)) {
+                                    std::cout << "{\"error\": \"Invalid max frequency argument\"}" << std::endl;
+                                    exitCode = 1;
+                                } else if (v < r.minValue || v > r.maxValue) {
                                     std::cout << "{\"error\": \"Max frequency outside driver range\", \"min\": " << r.minValue << ", \"max\": " << r.maxValue << "}" << std::endl;
                                     exitCode = 1;
                                 } else {

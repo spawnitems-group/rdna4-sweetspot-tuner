@@ -48,7 +48,7 @@
 #include <thread>
 #include <vector>
 
-static const char* TOOL_VERSION = "1.8.5";
+static const char* TOOL_VERSION = "1.8.6";
 
 // ------------------------------------------------------------------------------------------------ small helpers
 using Clock = std::chrono::steady_clock;
@@ -1372,6 +1372,50 @@ static void t_mat_jump(double seconds) {
         for (int b = 0; b < 3 && !should_stop(t_end); ++b) M.run(gf, M.iters_for(gf, 6 + 10 * rnd01()), "matrix load jump");
     }
 }
+// v1.8.6 OCCT-style 3D Adaptive variable-load sweep: steps smoothly across 8 intermediate V/F operating tiers
+// (15%..100%..50% CU/pixel load) so mid-curve boost bins are tested under realistic dynamic load – every frame/block verified.
+static void t_varload(double seconds) {
+    static const double tiers[] = {0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 1.00, 0.50};
+    double t_end = now_s() + seconds;
+    double per_tier = std::max(0.25, seconds / 8.0);
+    for (int i = 0; i < 8 && !should_stop(t_end); ++i) {
+        double tier = tiers[i];
+        double step_end = std::min(t_end, now_s() + per_tier);
+        uint32_t g = std::max(1u, (uint32_t)(A.full_groups * tier));
+        uint32_t it = A.iters_for(g, 1.5 + 5.0 * tier);
+        uint32_t q = X.ready ? X.quads_for(0.5 + 11.5 * tier) : 0;
+        uint32_t xit = (uint32_t)(6 + tier * 22.0);
+        while (now_s() < step_end && !should_stop(t_end)) {
+            if (X.ready) X.run(q, xit, "varload gfx");
+            if (!should_stop(t_end)) A.run(g, it, "varload alu");
+        }
+    }
+}
+// v1.8.6 deep idle-to-load wake-up test (Alt-Tab / UE5 menus / cold-boot P-state transitions): sleeps 0.6..2.0 s
+// so SMU drops core + memory clocks to low idle P-states, then fires a light menu frame + immediate heavy slam.
+static void t_idlejump(double seconds) {
+    static const double sleeps[] = {0.7, 1.4, 2.0, 0.9, 1.6};
+    double t_end = now_s() + seconds;
+    uint32_t gl = std::max(1u, C.cus / 8), it_l = A.iters_for(gl, 8);
+    uint32_t gf = A.full_groups, it_f = A.iters_for(gf, 10);
+    for (int k = 0; !should_stop(t_end); ++k) {
+        double rem = t_end - now_s();
+        if (rem <= 0.15) break;
+        double sl = std::min(sleeps[k % 5], std::max(0.1, rem * 0.45));
+        wait_until(now_s() + sl);
+        if (should_stop(t_end)) break;
+        if (X.ready) {
+            X.run(X.quads_for(0.4), 4, "idlejump menu");
+            if (!should_stop(t_end)) {
+                begin(); for (int b = 0; b < 2; ++b) X.record(X.quads_for(10), 22); submit_wait("idlejump slam");
+            }
+        } else {
+            A.run(gl, it_l, "idlejump wake");
+            if (!should_stop(t_end)) A.run(gf, it_f, "idlejump slam");
+        }
+        if (G.ready && !should_stop(t_end)) G.run(G.lg, "idlejump gemm");
+    }
+}
 // boost trap: light load lets the GPU climb to its highest clock bin (where undervolts usually fail);
 // short full-load slams from that state reproduce menu -> gameplay / cutscene transitions.
 static void t_boost(double seconds) {
@@ -1531,7 +1575,7 @@ int main(int argc, char** argv) {
     A.calibrate();
     T.init(SPV_TRANS, SPV_TRANS_SIZE);
     T.calibrate();
-    g_inject = O.inject && (O.test == "alu" || O.test == "trans" || O.test == "transpart" || O.test == "transcycle" || O.test == "boost" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
+    g_inject = O.inject && (O.test == "alu" || O.test == "trans" || O.test == "transpart" || O.test == "transcycle" || O.test == "boost" || O.test == "varload" || O.test == "idlejump" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
     g_inject_rt = O.inject && O.test == "rt";
     g_inject_vram = O.inject && O.test == "vram";
     bool need_mat = O.mat && (O.test == "mat" || O.test == "matjump" || O.test == "matfull" || O.test == "aicycle" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
@@ -1541,7 +1585,7 @@ int main(int argc, char** argv) {
         else g_res.mat = C.has_f16 ? "unsupported" : "no-fp16";
     }
     g_inject_mat = O.inject && (O.test == "mat" || O.test == "matjump" || O.test == "matfull");   // after calibration, like the ALU inject
-    bool need_gemm = O.gemm && (O.test == "gemm" || O.test == "gemmsmall" || O.test == "gemmfull" || O.test == "aicycle" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
+    bool need_gemm = O.gemm && (O.test == "gemm" || O.test == "gemmsmall" || O.test == "gemmfull" || O.test == "aicycle" || O.test == "idlejump" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
     if (!O.gemm) g_res.gemm = "disabled";
     else if (need_gemm) g_res.gemm = G.init() ? "ok" : "unsupported";
     g_inject_gemm = O.inject && (O.test == "gemm" || O.test == "gemmsmall" || O.test == "gemmfull");
@@ -1549,7 +1593,7 @@ int main(int argc, char** argv) {
         if (!R.init(O.rt_tris)) g_res.rt = "unsupported";
         else g_res.rt = "ok";
     }
-    bool need_gfx = O.gfx && (O.hot || O.test == "gfx" || O.test == "gfxburst" || O.test == "vram" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
+    bool need_gfx = O.gfx && (O.hot || O.test == "gfx" || O.test == "gfxburst" || O.test == "varload" || O.test == "idlejump" || O.test == "vram" || O.test == "screen" || O.test == "suite" || O.test == "selfcheck");
     if (!O.gfx) g_res.gfx = "disabled";
     else if (need_gfx) { if (X.init(R.ready ? R.tlas : VK_NULL_HANDLE)) { X.calibrate(); g_res.gfx = "ok"; } else g_res.gfx = C.has_gfx ? "unsupported" : "no-graphics-queue"; }
     g_inject_gfx = O.inject && (O.test == "gfx" || O.test == "gfxburst");
@@ -1561,7 +1605,7 @@ int main(int argc, char** argv) {
     auto part = [&](const char* name, double secs, auto fn) {
         uint64_t e0 = total_errors();
         std::string n = name;
-        bool heavy = n == "gfx" || n == "alu" || n == "vram" || n == "matfull" || n == "gemmfull" || n == "trans";
+        bool heavy = n == "gfx" || n == "alu" || n == "vram" || n == "matfull" || n == "gemmfull" || n == "trans" || n == "varload" || n == "idlejump";
         if (!O.hot || heavy) {
             uint64_t h0 = g_heat_err;
             fn(secs);
@@ -1589,6 +1633,8 @@ int main(int argc, char** argv) {
     double s = O.seconds;
     if (t == "alu") part("alu", s, [](double x) { t_steady(x, O.load); });
     else if (t == "boost") part("boost", s, t_boost);
+    else if (t == "varload") part("varload", s, t_varload);
+    else if (t == "idlejump") part("idlejump", s, t_idlejump);
     else if (t == "transient") part("transient", s, t_transient);
     else if (t == "stutter") part("stutter", s, t_stutter);
     else if (t == "resonance") part("resonance", s, t_resonance);
@@ -1621,20 +1667,21 @@ int main(int argc, char** argv) {
         // v1.4: transcendental unit first (the only native load that matches where AI work failed), then aicycle
         // v1.5: the 768 GEMM (all variants) – the only native load matching where AI work failed – gets 40 %
         // v1.6: graphics pipeline (game crashes) gets 30 %, the compute/AI parts share the rest
-        P ps[] = {{"gfxburst", 0.22, t_gfx_burst, X.ready}, {"gfx", 0.08, t_gfx, X.ready}, {"gemmsmall", 0.14, t_gemm_small, true},
-                  {"aicycle", 0.12, t_ai_cycle, true}, {"transcycle", 0.08, t_trans_cycle, true}, {"boost", 0.10, t_boost, true},
-                  {"resonance", 0.07, t_resonance, true}, {"rt", 0.07, t_rt, R.ready}, {"matjump", 0.06, t_mat_jump, M.ready},
-                  {"transient", 0.06, t_transient, true}};
+        // v1.8.6: add varload (OCCT-style 15..100% V/F curve sweep) into screen
+        P ps[] = {{"gfxburst", 0.19, t_gfx_burst, X.ready}, {"varload", 0.12, t_varload, true}, {"gfx", 0.07, t_gfx, X.ready},
+                  {"gemmsmall", 0.13, t_gemm_small, true}, {"aicycle", 0.11, t_ai_cycle, true}, {"transcycle", 0.08, t_trans_cycle, true},
+                  {"boost", 0.09, t_boost, true}, {"resonance", 0.06, t_resonance, true}, {"rt", 0.06, t_rt, R.ready},
+                  {"matjump", 0.05, t_mat_jump, M.ready}, {"transient", 0.04, t_transient, true}};
         double wsum = 0;
         for (auto& x : ps) if (x.on) wsum += x.w;
         for (auto& x : ps) if (x.on && (O.keep_going || total_errors() == 0)) part(x.n, s * x.w / wsum, x.fn);
     } else if (t == "suite" || t == "selfcheck") {   // everything, time-sliced – used for hardening
-        double slice = t == "selfcheck" ? s / 24.0 : std::max(4.0, s / 48.0);
+        double slice = t == "selfcheck" ? s / 25.0 : std::max(4.0, s / 50.0);
         double t_end = now_s() + s;
         int k = 0;
         while (now_s() < t_end && (O.keep_going || total_errors() == 0)) {
             double left = std::min(slice, t_end - now_s());
-            switch (k++ % 24) {   // aicycle gets 3 of 15 slices (it found nothing alone at idle clocks)
+            switch (k++ % 25) {   // aicycle gets 3 of 25 slices; varload covers mid-curve V/F bins
                 case 0: part("boost", left, t_boost); break;
                 case 1: part("transient", left, t_transient); break;
                 case 2: part("resonance", left, t_resonance); break;
@@ -1653,6 +1700,7 @@ int main(int argc, char** argv) {
                 case 18: case 19: case 20: part("gemmsmall", left, t_gemm_small); break;
                 case 21: case 22: if (X.ready) part("gfxburst", left, t_gfx_burst); else part("boost", left, t_boost); break;
                 case 23: if (X.ready) part("gfx", left, t_gfx); else part("transient", left, t_transient); break;
+                case 24: part("varload", left, t_varload); break;
             }
         }
     } else fail_init("unknown --test " + t);

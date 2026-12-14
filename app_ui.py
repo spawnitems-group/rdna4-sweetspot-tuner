@@ -25,7 +25,7 @@ import ui_checks
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.33"
+APP_VERSION = "v3.5.34"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -1685,18 +1685,33 @@ class SweetSpotApp:
                    "Cool": [(30, 25), (45, 40), (55, 55), (65, 75), (75, 100)]}
 
     def _bridge(self, args, timeout=10):
-        try:
-            cmd = [BRIDGE_EXE]
-            uid = self._gpu_id()
-            args_s = [str(a) for a in args]
-            if uid is not None and args_s and args_s[0] not in ("--gpu", "--list-gpus"):
-                cmd += ["--gpu", str(uid)]
-            p = subprocess.run(cmd + args_s, capture_output=True, text=True, timeout=timeout,
-                               creationflags=CREATE_NO_WINDOW)
-            out = (p.stdout or "").strip().splitlines()
-            return json.loads(out[-1]) if out else {"error": (p.stderr or _("no answer")).strip()[:200]}
-        except Exception as e:
-            return {"error": str(e)}
+        import autotuner as _at
+        args_s = [str(a) for a in args]
+        last_err = _("no answer")
+        for attempt in range(2):
+            try:
+                cmd = [BRIDGE_EXE]
+                if getattr(_at, "_ADLX_LEGACY_MODE", False) and "--adlx-legacy" not in args_s:
+                    cmd += ["--adlx-legacy"]
+                uid = self._gpu_id()
+                if uid is not None and args_s and args_s[0] not in ("--gpu", "--list-gpus", "--adlx-legacy"):
+                    cmd += ["--gpu", str(uid)]
+                p = subprocess.run(cmd + args_s, capture_output=True, text=True, errors="replace", timeout=timeout,
+                                   creationflags=CREATE_NO_WINDOW)
+                out = (p.stdout or "").strip().splitlines()
+                if out:
+                    data = json.loads(out[-1])
+                    if isinstance(data, dict) and data.get("adlx_legacy_mode"):
+                        _at._ADLX_LEGACY_MODE = True
+                    return data
+                last_err = (p.stderr or f"exit {p.returncode}").strip()[:200]
+                if attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                return {"error": last_err}
+            except Exception as e:
+                return {"error": str(e)}
+        return {"error": last_err}
 
     def open_fan_editor(self):
         if self.is_running:

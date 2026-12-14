@@ -402,11 +402,26 @@ class RDNA4LinuxAutoTuner:
             off = max(0, min(off, dmax - int(base)))
         return off
 
+    @staticmethod
+    def _is_range_rejection(err_msg):
+        m = str(err_msg or "").lower()
+        return any(k in m for k in ("outside range", "out of range", "below minimum", "exceeds maximum", "below driver minimum", "rejected"))
+
     def smart_apply(self, uv, vram, cap):
+        self.last_apply_error = ""
+        self.last_apply_rejected = False
         r = self.bridge.set_uv(uv)
         ok = "error" not in r
+        if not ok:
+            self.last_apply_error = str(r.get("error", ""))
+            self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
         if vram is not None:
-            ok = ok and "error" not in self.bridge.set_vram(vram)   # a rejected clock must never be "tested"
+            rv = self.bridge.set_vram(vram)
+            if "error" in rv:
+                ok = False
+                if not self.last_apply_error:
+                    self.last_apply_error = str(rv.get("error", ""))
+                    self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
         if cap is not None:
             self.bridge.set_clock_cap(cap)
         return ok
@@ -450,6 +465,15 @@ class RDNA4LinuxAutoTuner:
         self.smart_cooldown(64.0, 15)
         _, f_clk, f_pwr, f_gf = self.run_egl_validation_pass(6, mode="core_uv")
         self.log(f"    -> same-temperature comparison: factory {s_gf} GFLOPS at {s_pwr} W | tuned {f_gf} GFLOPS at {f_pwr} W")
+        # v3.5.34: silent GPU clock-stretching detection (SMU inserts wait states while reported MHz stays high)
+        if s_gf > 0 and f_gf > 0 and s_clk > 0 and f_clk > 0 and int(getattr(self, "power_limit", 0) or 0) >= 0 and (self.clock_cap is None or self.cap_mhz >= 0):
+            s_ipc = s_gf / (s_clk / 1000.0)
+            f_ipc = f_gf / (f_clk / 1000.0)
+            if f_clk >= s_clk - 25 and f_gf < s_gf * 0.975 and f_ipc < s_ipc * 0.975:
+                drop_pct = (1.0 - f_gf / s_gf) * 100.0
+                self.log(f"    [!] Possible clock stretching detected: reported clock stayed at {f_clk} MHz (stock {s_clk} MHz), "
+                         f"but real throughput fell {drop_pct:.1f} % ({s_gf} -> {f_gf} GFLOPS, {s_ipc:.0f} -> {f_ipc:.0f} GF/GHz). "
+                         "Raise core voltage by +5..10 mV if you want full effective performance.")
         return (s_clk, s_pwr, s_gf), (f_clk, f_pwr, f_gf)
 
     def smart_set_power(self, pct):
@@ -952,8 +976,10 @@ class RDNA4LinuxAutoTuner:
             return
         base_vram_val = int(self.state.get("base_vram_mhz", 2500))
         heal_vram = 8 if 0 < base_vram_val < 1800 else 15
+        cold_vram_step = 12 if 0 < base_vram_val < 1800 else 25
         vals = {"uv_mv": int(uv_mv), "vram_mhz": int(vram_mhz), "base_vram_mhz": base_vram_val,
-                "power_pct": int(self.power_limit), "clock_cap": self.clock_cap, "heal_mv": 10, "heal_vram_mhz": heal_vram, "heals": 0,
+                "power_pct": int(self.power_limit), "clock_cap": self.clock_cap, "heal_mv": 10, "heal_vram_mhz": heal_vram,
+                "cold_vram_step": cold_vram_step, "heals": 0, "coldboot_pending": True, "coldboot_attempts": 0,
                 "gpu": self.bridge.pci_slot or self.bridge.card_name or self.gpu_spec, "pci_bus": self.pci_bus, "gpu_name": gpu_name}
         try:
             os.makedirs(PERSIST_DIR, mode=0o755, exist_ok=True)
@@ -962,6 +988,11 @@ class RDNA4LinuxAutoTuner:
             import shutil
             shutil.copyfile(os.path.join(WORK_DIR, "linux_sysfs_bridge.py"), os.path.join(PERSIST_DIR, "linux_sysfs_bridge.py"))
             os.chmod(os.path.join(PERSIST_DIR, "linux_sysfs_bridge.py"), 0o644)
+            stress_src = smart_engine.tool_path(WORK_DIR)
+            if stress_src and os.path.isfile(stress_src):
+                stress_dst = os.path.join(PERSIST_DIR, "rdna4_stress")
+                shutil.copyfile(stress_src, stress_dst)
+                os.chmod(stress_dst, 0o755)
         except Exception as e:
             self.log(f"[!] Could not prepare {PERSIST_DIR} for the boot service: {e} (run with sudo?)")
             return
@@ -970,8 +1001,8 @@ class RDNA4LinuxAutoTuner:
         apply_py = os.path.join(PERSIST_DIR, "apply_sweetspot_linux.py")
         with open(apply_py, "w", encoding="utf-8") as f:
             f.write(f'''#!/usr/bin/env python3
-"""Boot apply for the RDNA 4 Sweet-Spot Tuner (generated): canary + self-healing, then apply via linux_sysfs_bridge.
-Runs as root from the root-owned folder {PERSIST_DIR} only (v3.5.30)."""
+"""Boot apply for the RDNA 4 Sweet-Spot Tuner (generated): canary + self-healing + cold-boot check (v3.5.34),
+then apply via linux_sysfs_bridge. Runs as root from the root-owned folder {PERSIST_DIR} only."""
 import json, os, subprocess, sys, time
 sys.path.insert(0, {PERSIST_DIR!r})
 from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
@@ -1006,13 +1037,71 @@ with open(canary, "w", encoding="utf-8") as cf:
     cf.flush()
     os.fsync(cf.fileno())
 b.reset()
-if v["power_pct"]:
+if v.get("power_pct"):
     b.set_power_limit(v["power_pct"])
 b.apply_tuning(v["uv_mv"], v["vram_mhz"])
 if v.get("clock_cap") is not None:
     b.set_clock_cap(v["clock_cap"])
 time.sleep(15)
 os.remove(canary)
+# v3.5.34 Linux cold-boot check (parity with Windows): verify tuned values on a cold card (hotspot <= 50 C)
+stress = os.path.join(D, "rdna4_stress")
+if v.get("coldboot_pending") and os.path.isfile(stress):
+    st = b.get_telemetry() or {{}}
+    hot = float(st.get("hotspot_c") or 0)
+    if 0 < hot <= 50:
+        note(f"Cold-boot check: card at {{hot:.0f}} C - testing {{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz cold...")
+        v["coldboot_attempts"] = int(v.get("coldboot_attempts") or 0) + 1
+        save(v)
+        s_args = ["--pci-bus", str(v["pci_bus"])] if v.get("pci_bus") is not None and int(v["pci_bus"]) >= 0 else []
+        fail, core_only = None, False
+        for tname, tsec in (("boost", "15"), ("idlejump", "20"), ("vram", "30"), ("gfxburst", "20")):
+            try:
+                p = subprocess.run([stress, "--test", tname, "--seconds", tsec, "--quiet"] + s_args, capture_output=True, text=True, timeout=180)
+                rc = p.returncode
+                if rc in (2, 4):
+                    detail = ""
+                    try:
+                        jline = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip().startswith("{{")][-1]
+                        j = json.loads(jline)
+                        pts = j.get("parts") or {{}}
+                        pstr = ",".join(f"{{k}}:{{n}}" for k, n in pts.items() if n)
+                        if rc == 2 and tname == "vram" and pts.get("gfx", 0) > 0 and pts.get("vram", 0) == 0 and int(j.get("pcie_errors") or 0) == 0:
+                            core_only = True
+                        detail = f"errors={{j.get('errors')}} parts=[{{pstr}}] ({{j.get('first_error', '')}})"
+                    except Exception:
+                        detail = (p.stdout or "").strip()[:160]
+                    fail = f"{{tname}} (exit {{rc}}): {{detail}}"
+                    break
+                if rc == 3:
+                    note(f"Cold-boot check: {{tname}} could not run - skipped")
+            except Exception as e:
+                fail = f"{{tname}} exception: {{e}}"
+                break
+        if fail is None:
+            v["coldboot_pending"] = False
+            v["coldboot_verified"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            note("Cold-boot check passed - the values hold on a cold card too.")
+        else:
+            b.reset()
+            old = f"{{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz"
+            if v["coldboot_attempts"] >= 3:
+                v["uv_mv"] = 0; v["vram_mhz"] = v["base_vram_mhz"]; v["coldboot_pending"] = False
+            else:
+                v["uv_mv"] = min(0, int(v["uv_mv"]) + 10)
+                if not core_only and int(v["vram_mhz"]) > int(v["base_vram_mhz"]):
+                    v["vram_mhz"] = max(int(v["base_vram_mhz"]), int(v["vram_mhz"]) - int(v.get("cold_vram_step") or 12))
+            note(f"Cold-boot check FAILED: {{fail}} -> {{old}} -> {{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz")
+            if v.get("power_pct"):
+                b.set_power_limit(v["power_pct"])
+            b.apply_tuning(v["uv_mv"], v["vram_mhz"])
+            if v.get("clock_cap") is not None:
+                b.set_clock_cap(v["clock_cap"])
+        save(v)
+    elif hot > 50:
+        note(f"Cold-boot check postponed: card already at {{hot:.0f}} C - runs at the next cold boot.")
+    else:
+        note("Cold-boot check postponed: no temperature reading from the driver.")
 ''')
         os.chmod(apply_py, 0o755)
         # v3.5.30: no "After=multi-user.target" – with WantedBy=multi-user.target that is an ordering cycle and systemd

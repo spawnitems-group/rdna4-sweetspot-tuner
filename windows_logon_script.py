@@ -2,7 +2,7 @@
 cold-boot check. v3.5.33: moved out of autotuner.py unchanged; autotuner.logon_script_text() fills in the folders.
 Placeholders: __DIR__ (tuner folder), __SECURE__ (admin-only folder), __LSV__ (LOGON_SCRIPT_VERSION)."""
 
-LOGON_SCRIPT_VERSION = "3.5.32.1"   # bump when the logon script changes: the app then refreshes an installed older copy
+LOGON_SCRIPT_VERSION = "3.5.34.1"   # bump when the logon script changes: the app then refreshes an installed older copy
 
 TEMPLATE = r"""# RDNA 4 Sweet-Spot Tuner – logon apply with crash canary + self-healing (generated, safe to read)
 # logon-script __LSV__
@@ -13,6 +13,22 @@ $valsFile = Join-Path $dir 'sweetspot_values.json'
 $canary = Join-Path $dir 'boot_canary.lock'
 $log = Join-Path $dir 'watchdog.log'
 function Note($m) { Add-Content -Path $log -Value ("[" + (Get-Date -Format s) + "] " + $m) }
+function Invoke-Bridge([string[]]$bArgs) {
+    # v3.5.34: verify exit code + JSON status and retry once on transient ADLX hiccups instead of silently ignoring failures
+    for ($try = 0; $try -lt 2; $try++) {
+        $raw = (& $bridge @gpuArgs @bArgs 2>$null | Out-String).Trim()
+        $rc = $LASTEXITCODE
+        if ($rc -eq 0 -and $raw) {
+            try {
+                $obj = $raw | ConvertFrom-Json
+                if ($obj -and $obj.status -eq 'ok') { return $obj }
+            } catch {}
+        }
+        if ($try -eq 0) { Start-Sleep -Milliseconds 500 }
+    }
+    Note ("Bridge call failed (" + ($bArgs -join ' ') + "): exit=" + $rc)
+    return $null
+}
 $tmp = $valsFile + '.tmp'
 # v3.5.32: the values in use are also remembered per AMD driver version (driver_profiles), so switching on purpose between
 # known drivers (e.g. one for gaming, an older one for AI work) restores that driver's own values instead of safer ones
@@ -35,7 +51,7 @@ if (Test-Path $valsFile) {
     } catch {}
 }
 if (Test-Path $canary) {
-    & $bridge @gpuArgs --reset | Out-Null
+    Invoke-Bridge @('--reset') | Out-Null
     Remove-Item $canary -Force
     Note 'Previous logon crashed right after applying -> factory values this time.'
     exit 1
@@ -60,7 +76,7 @@ try {
     }
 } catch { Note ("Event log check failed: " + $_) }
 New-Item -ItemType File -Path $canary -Force | Out-Null
-& $bridge @gpuArgs --reset | Out-Null
+Invoke-Bridge @('--reset') | Out-Null
 # v3.5.7: a new AMD driver can change how far a card undervolts (Reddit reports with 26.11.2). New driver -> safer
 # values once (+15 mV, -25 MHz VRAM) and a message to re-tune. v3.5.32: a driver this PC already ran the tuner's values
 # with (driver_profiles) gets exactly those values back - no penalty for switching between known drivers.
@@ -91,11 +107,11 @@ if ($v.driver -and $drvNow -and ($drvNow -ne $v.driver)) {
     }
     $v.driver = $drvNow
 }
-if ($v.power_pct -ne 0) { & $bridge @gpuArgs --set-power $v.power_pct | Out-Null }
-if ($v.legacy_abs) { & $bridge @gpuArgs --set-uv $v.uv_mv --legacy-abs | Out-Null } else { & $bridge @gpuArgs --set-uv $v.uv_mv | Out-Null }
-if ($v.vram_oc) { & $bridge @gpuArgs --set-vram $v.vram_mhz $v.fast_timing | Out-Null }
-if ($null -ne $v.clock_cap) { & $bridge @gpuArgs --set-clock $v.clock_cap | Out-Null }
-if ($null -ne $v.fan) { & $bridge @gpuArgs --set-fan $v.fan[0] $v.fan[1] | Out-Null }
+if ($v.power_pct -ne 0) { Invoke-Bridge @('--set-power', "$($v.power_pct)") | Out-Null }
+if ($v.legacy_abs) { Invoke-Bridge @('--set-uv', "$($v.uv_mv)", '--legacy-abs') | Out-Null } else { Invoke-Bridge @('--set-uv', "$($v.uv_mv)") | Out-Null }
+if ($v.vram_oc) { Invoke-Bridge @('--set-vram', "$($v.vram_mhz)", "$($v.fast_timing)") | Out-Null }
+if ($null -ne $v.clock_cap) { Invoke-Bridge @('--set-clock', "$($v.clock_cap)") | Out-Null }
+if ($null -ne $v.fan) { Invoke-Bridge @('--set-fan', "$($v.fan[0])", "$($v.fan[1])") | Out-Null }
 $v.last_apply = (Get-Date).ToString('o')
 SaveVals
 if ($drvChanged) {
@@ -115,11 +131,18 @@ Remove-Item $canary -Force -ErrorAction SilentlyContinue
 # values at once (+10 mV, -25 MHz VRAM), the next cold start checks again; 3 failures -> factory values.
 $stress = Join-Path '__SECURE__' 'rdna4_stress.exe'
 if ($v.coldboot_pending -and (Test-Path $stress)) {
-    $st = $null
-    try { $st = (& $bridge @gpuArgs --status | Out-String) | ConvertFrom-Json } catch {}
+    $st = Invoke-Bridge @('--status')
     $hot = if ($st -and $st.hotspot_c) { [double]$st.hotspot_c } else { 0 }
+    # v3.5.34: skip/postpone if the user already started a game or heavy GPU app (> 1500 MB dedicated VRAM)
+    $busyMb = 0
+    try {
+        $c = Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue
+        if ($c) { $busyMb = [int](($c.CounterSamples | Measure-Object -Property CookedValue -Sum).Sum / 1MB) }
+    } catch {}
     # "cold" = the card's hotspot, not the uptime: with Windows Fast Startup a shutdown keeps the old boot time
-    if ($hot -gt 0 -and $hot -le 50) {
+    if ($busyMb -gt 1500) {
+        Note ("Cold-boot check postponed: GPU already busy (" + $busyMb + " MB VRAM in use) - runs at the next idle cold start.")
+    } elseif ($hot -gt 0 -and $hot -le 50) {
         Note ("Cold-boot check: card at " + $hot + " C - testing " + $v.uv_mv + " mV / " + $v.vram_mhz + " MHz cold...")
         # count the attempt BEFORE testing: if the test itself crashes the PC, the event-log check above makes the values
         # safer at the next logon and this check runs again - after 3 attempts it ends with factory values
@@ -127,10 +150,35 @@ if ($v.coldboot_pending -and (Test-Path $stress)) {
         SaveVals
         $sArgs = @(); if ($null -ne $v.pci_bus -and "$($v.pci_bus)" -ne "" -and [int]$v.pci_bus -ge 0) { $sArgs = @('--pci-bus', "$($v.pci_bus)") }
         $fail = $null
-        foreach ($t in @(@('boost', '20'), @('transient', '20'), @('vram', '30'), @('gfxburst', '20'))) {
+        $coreOnlyFail = $false
+        foreach ($t in @(@('boost', '15'), @('idlejump', '20'), @('vram', '30'), @('gfxburst', '20'))) {
             $out = & $stress --test $t[0] --seconds $t[1] --quiet @sArgs 2>$null | Out-String
             $rc = $LASTEXITCODE
-            if ($rc -eq 2 -or $rc -eq 4) { $o = ($out.Trim() -replace '\s+', ' '); $fail = $t[0] + " (exit " + $rc + "): " + $o.Substring(0, [math]::Min(160, $o.Length)); break }
+            if ($rc -eq 2 -or $rc -eq 4) {
+                $detail = ""
+                try {
+                    $j = ($out.Trim() -split "`n" | Where-Object { $_.Trim() -match '^\{.*\}$' } | Select-Object -Last 1) | ConvertFrom-Json
+                    $partsStr = ""; $vramErr = 0; $gfxErr = 0
+                    if ($j.parts) {
+                        $psList = @()
+                        foreach ($prop in $j.parts.PSObject.Properties) {
+                            if ([int64]$prop.Value -gt 0) {
+                                $psList += ($prop.Name + ":" + $prop.Value)
+                                if ($prop.Name -eq 'vram') { $vramErr += [int64]$prop.Value }
+                                if ($prop.Name -eq 'gfx') { $gfxErr += [int64]$prop.Value }
+                            }
+                        }
+                        $partsStr = $psList -join ","
+                    }
+                    if ($rc -eq 2 -and $t[0] -eq 'vram' -and $gfxErr -gt 0 -and $vramErr -eq 0 -and [int64]$j.pcie_errors -eq 0) { $coreOnlyFail = $true }
+                    $detail = "errors=" + $j.errors + ($(if ($partsStr) { " parts=[" + $partsStr + "]" } else { "" })) + ($(if ($j.first_error) { " (" + $j.first_error + ")" } else { "" }))
+                } catch {
+                    $o = ($out.Trim() -replace '\s+', ' ')
+                    $detail = $o.Substring(0, [math]::Min(180, $o.Length))
+                }
+                $fail = $t[0] + " (exit " + $rc + "): " + $detail
+                break
+            }
             if ($rc -eq 3) { Note ("Cold-boot check: " + $t[0] + " could not run - skipped") }
         }
         if ($null -eq $fail) {
@@ -139,22 +187,22 @@ if ($v.coldboot_pending -and (Test-Path $stress)) {
             Note "Cold-boot check passed - the values hold on a cold card too."
             $msg = $null   # a pass is logged only (watchdog.log + app); users see a window only when something was changed
         } else {
-            & $bridge @gpuArgs --reset | Out-Null
+            Invoke-Bridge @('--reset') | Out-Null
             $old = "$($v.uv_mv) mV / $($v.vram_mhz) MHz"
             if ($v.coldboot_attempts -ge 3) {
                 $v.uv_mv = 0; $v.vram_oc = $false; $v.coldboot_pending = $false
                 $msg = "The cold-boot check failed 3 times.`n`nThe Sweet-Spot Tuner switched to factory voltage and memory clock. Please re-run the tuner with the preset Safest."
             } else {
                 $v.uv_mv = [math]::Min(0, $v.uv_mv + 10)
-                if ($v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - 25) }
+                if (-not $coreOnlyFail -and $v.vram_oc -and $v.vram_mhz -gt $v.base_vram_mhz) { $v.vram_mhz = [math]::Max($v.base_vram_mhz, $v.vram_mhz - 25) }
                 $msg = "The cold-boot check found a problem with your tuned values on a cold card ($fail).`n`nThe Sweet-Spot Tuner applied safer values: $($v.uv_mv) mV / $($v.vram_mhz) MHz. The next cold start checks them again."
             }
             Note ("Cold-boot check FAILED: " + $fail + " -> " + $old + " -> $($v.uv_mv) mV / $($v.vram_mhz) MHz (VRAM OC " + $v.vram_oc + ")")
-            if ($v.power_pct -ne 0) { & $bridge @gpuArgs --set-power $v.power_pct | Out-Null }
-            if ($v.legacy_abs) { & $bridge @gpuArgs --set-uv $v.uv_mv --legacy-abs | Out-Null } else { & $bridge @gpuArgs --set-uv $v.uv_mv | Out-Null }
-            if ($v.vram_oc) { & $bridge @gpuArgs --set-vram $v.vram_mhz $v.fast_timing | Out-Null }
-            if ($null -ne $v.clock_cap) { & $bridge @gpuArgs --set-clock $v.clock_cap | Out-Null }
-            if ($null -ne $v.fan) { & $bridge @gpuArgs --set-fan $v.fan[0] $v.fan[1] | Out-Null }
+            if ($v.power_pct -ne 0) { Invoke-Bridge @('--set-power', "$($v.power_pct)") | Out-Null }
+            if ($v.legacy_abs) { Invoke-Bridge @('--set-uv', "$($v.uv_mv)", '--legacy-abs') | Out-Null } else { Invoke-Bridge @('--set-uv', "$($v.uv_mv)") | Out-Null }
+            if ($v.vram_oc) { Invoke-Bridge @('--set-vram', "$($v.vram_mhz)", "$($v.fast_timing)") | Out-Null }
+            if ($null -ne $v.clock_cap) { Invoke-Bridge @('--set-clock', "$($v.clock_cap)") | Out-Null }
+            if ($null -ne $v.fan) { Invoke-Bridge @('--set-fan', "$($v.fan[0])", "$($v.fan[1])") | Out-Null }
             $v.last_apply = (Get-Date).ToString('o')   # a driver reset caused by this test is already handled - not twice
         }
         SaveVals

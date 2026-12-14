@@ -71,10 +71,10 @@ class EnginePowerMixin:
                  + (f", at most {max_loss * 100:.0f} % slower" if max_loss else "")
                  + f" – power limit {', '.join('%+d %%' % p for p in g['pl_grid'])} x max clock "
                  + ", ".join("%+d MHz" % o for o in offs) + "...")
-        # v3.5.32 (owner log 2026-12-08 21:24: the goal grid started right after the hot VRAM soak at 87 °C hotspot and
-        # hit the 94 °C cutoff within 8 s -> fan boost + retry): start the grid from a moderately warm card instead
+        # v3.5.32 / v3.5.34 (owner logs 2026-12-08 & 2026-12-12: 72 °C exited in 3 s on a heat-soaked cooler and still
+        # hit 94 °C 14 s later): cool to 65 °C so the heatsink and fan speed settle before the goal grid starts.
         self.p.smart_reset()
-        self.p.smart_cooldown(72.0, 60)
+        self.p.smart_cooldown(65.0, 60)
 
         def setp(pct, off):
             if not self.p.smart_set_power(pct):

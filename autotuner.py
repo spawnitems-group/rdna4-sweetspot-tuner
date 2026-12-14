@@ -142,6 +142,7 @@ def is_admin():
 
 
 _GPU_NAME = {}
+_ADLX_LEGACY_MODE = False   # v3.5.34: cached once --adlx-legacy is detected so bridge skips normal-init re-exec
 
 
 def _is_integrated_radeon(name, vram_mb=0):
@@ -160,12 +161,16 @@ def list_radeon_gpus():
     Fallback: WMI Win32_VideoController (classified so AM5 iGPUs never shadow a discrete RX card)."""
     gpus = []
     if os.path.exists(BRIDGE_EXE):
+        global _ADLX_LEGACY_MODE
         try:
-            r = subprocess.run([BRIDGE_EXE, "--list-gpus"], capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW)
+            cmd = [BRIDGE_EXE] + (["--adlx-legacy"] if _ADLX_LEGACY_MODE else []) + ["--list-gpus"]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW)
             for line in reversed((r.stdout or "").splitlines()):
                 line = line.strip()
                 if line.startswith("{"):
                     data = json.loads(line)
+                    if data.get("adlx_legacy_mode"):
+                        _ADLX_LEGACY_MODE = True
                     for g in (data.get("gpus") or []):
                         name = str(g.get("name") or "AMD Radeon GPU")
                         vram_mb = int(g.get("vram_mb") or 0)
@@ -652,55 +657,66 @@ class RDNA4AutoTuner:
         return res
 
     def _call_bridge(self, args, quiet=False):
+        global _ADLX_LEGACY_MODE
         args = [str(a) for a in args]
         if self.is_legacy_rdna and len(args) >= 2 and args[0] == "--set-uv" and "--legacy-abs" not in args:
             args = args + ["--legacy-abs"]
-        if self.gpu_id is not None and args and args[0] not in ("--gpu", "--list-gpus"):
+        if self.gpu_id is not None and args and args[0] not in ("--gpu", "--list-gpus", "--adlx-legacy"):
             args = ["--gpu", str(self.gpu_id)] + args
         if not os.path.exists(BRIDGE_EXE):
             err = f"Bridge binary missing at: {BRIDGE_EXE}"
             if not quiet:
                 self.log(f"[DEBUG] {err}")
             return {"error": err}
-        try:
-            res = subprocess.run([BRIDGE_EXE] + args, capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
-            out = res.stdout.strip()
-            err_out = res.stderr.strip()
-            rc = res.returncode
-            rc_hex = hex(rc & 0xFFFFFFFF) if rc != 0 else "0x0"
+        # v3.5.34: retry once on transient empty/crash exit (e.g. concurrent ADLX polling), and reuse --adlx-legacy once seen
+        last_err = ""
+        for attempt in range(2):
+            run_args = (["--adlx-legacy"] if (_ADLX_LEGACY_MODE and "--adlx-legacy" not in args) else []) + args
+            try:
+                res = subprocess.run([BRIDGE_EXE] + run_args, capture_output=True, text=True, errors="replace", timeout=10, creationflags=CREATE_NO_WINDOW)
+                out = res.stdout.strip()
+                err_out = res.stderr.strip()
+                rc = res.returncode
+                rc_hex = hex(rc & 0xFFFFFFFF) if rc != 0 else "0x0"
 
-            if out:
-                try:
-                    parsed = json.loads(out)
-                    if "error" in parsed and not quiet:
-                        self.log(f"[DEBUG] Bridge reported error on {args}: {parsed['error']}")
-                    elif "error" not in parsed:
-                        if self.gpu_id is None and parsed.get("unique_id") is not None:
-                            self.gpu_id = parsed["unique_id"]
-                        if self.pci_bus is None and parsed.get("pci_bus") is not None and int(parsed["pci_bus"]) >= 0:
-                            self.pci_bus = int(parsed["pci_bus"])
-                    return parsed
-                except Exception:
-                    pass
+                if out:
+                    try:
+                        parsed = json.loads(out)
+                        if parsed.get("adlx_legacy_mode"):
+                            _ADLX_LEGACY_MODE = True
+                        if "error" in parsed and not quiet:
+                            self.log(f"[DEBUG] Bridge reported error on {args}: {parsed['error']}")
+                        elif "error" not in parsed:
+                            if self.gpu_id is None and parsed.get("unique_id") is not None:
+                                self.gpu_id = parsed["unique_id"]
+                            if self.pci_bus is None and parsed.get("pci_bus") is not None and int(parsed["pci_bus"]) >= 0:
+                                self.pci_bus = int(parsed["pci_bus"])
+                        return parsed
+                    except Exception:
+                        pass
 
-            detail = f"ExitCode={rc} ({rc_hex}) | stdout='{out}' | stderr='{err_out}'"
-            if not quiet:
-                self.log(f"[DEBUG] Bridge call {args} failed -> {detail}")
-            return {"error": detail}
-        except OSError as e:
-            if getattr(e, "winerror", None) == 4551:
-                detail = (f"Windows Application Control / Smart App Control blocked {os.path.basename(BRIDGE_EXE)} (WinError 4551). "
-                          "Allow/unblock the extracted tuner folder in Windows Security -> App & browser control (or AppLocker/WDAC policy), or run from source.")
-            else:
+                last_err = f"ExitCode={rc} ({rc_hex}) | stdout='{out}' | stderr='{err_out}'"
+                if attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                if not quiet:
+                    self.log(f"[DEBUG] Bridge call {args} failed -> {last_err}")
+                return {"error": last_err}
+            except OSError as e:
+                if getattr(e, "winerror", None) == 4551:
+                    detail = (f"Windows Application Control / Smart App Control blocked {os.path.basename(BRIDGE_EXE)} (WinError 4551). "
+                              "Allow/unblock the extracted tuner folder in Windows Security -> App & browser control (or AppLocker/WDAC policy), or run from source.")
+                else:
+                    detail = f"Exception: {str(e)}"
+                if not quiet:
+                    self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
+                return {"error": detail}
+            except Exception as e:
                 detail = f"Exception: {str(e)}"
-            if not quiet:
-                self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
-            return {"error": detail}
-        except Exception as e:
-            detail = f"Exception: {str(e)}"
-            if not quiet:
-                self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
-            return {"error": detail}
+                if not quiet:
+                    self.log(f"[DEBUG] Bridge call {args} exception -> {detail}")
+                return {"error": detail}
+        return {"error": last_err or "Bridge call failed"}
 
     def _init_gl_context(self):
         user32 = ctypes.windll.user32
@@ -1379,6 +1395,15 @@ class RDNA4AutoTuner:
         self.cooldown_gate(target_c=64.0, max_wait_sec=15)
         _, f_clk, f_pwr, f_gf = self.run_gpu_validation_pass(6, mode="core_uv")
         self.log(f"    -> same-temperature comparison: factory {s_gf} GFLOPS at {s_pwr} W | tuned {f_gf} GFLOPS at {f_pwr} W")
+        # v3.5.34: silent GPU clock-stretching detection (SMU inserts wait states while reported MHz stays high)
+        if s_gf > 0 and f_gf > 0 and s_clk > 0 and f_clk > 0 and self.power_limit >= 0 and (self.clock_cap is None or self.cap_mhz >= 0):
+            s_ipc = s_gf / (s_clk / 1000.0)
+            f_ipc = f_gf / (f_clk / 1000.0)
+            if f_clk >= s_clk - 25 and f_gf < s_gf * 0.975 and f_ipc < s_ipc * 0.975:
+                drop_pct = (1.0 - f_gf / s_gf) * 100.0
+                self.log(f"    [!] Possible clock stretching detected: reported clock stayed at {f_clk} MHz (stock {s_clk} MHz), "
+                         f"but real throughput fell {drop_pct:.1f} % ({s_gf} -> {f_gf} GFLOPS, {s_ipc:.0f} -> {f_ipc:.0f} GF/GHz). "
+                         "Raise core voltage by +5..10 mV if you want full effective performance.")
         return (s_clk, s_pwr, s_gf), (f_clk, f_pwr, f_gf)
 
     def reapply_power(self):
@@ -1822,12 +1847,26 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             off = max(0, min(off, dmax - int(self.state.get("base_vram_mhz", 2500))))
         return off
 
+    @staticmethod
+    def _is_range_rejection(err_msg):
+        m = str(err_msg or "").lower()
+        return any(k in m for k in ("below driver minimum", "exceeds driver maximum", "outside driver range", "rejected by driver"))
+
     def smart_apply(self, uv, vram, cap):
+        self.last_apply_error = ""
+        self.last_apply_rejected = False
         r = self.call_bridge(["--set-uv", uv], quiet=True)
         ok = "error" not in r
+        if not ok:
+            self.last_apply_error = str(r.get("error", ""))
+            self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
         if vram is not None:
             rv = self.call_bridge(["--set-vram", vram, self.ft], quiet=True)
-            ok = ok and "error" not in rv          # a rejected VRAM clock must never be "tested" (it would not be set)
+            if "error" in rv:
+                ok = False
+                if not self.last_apply_error:
+                    self.last_apply_error = str(rv.get("error", ""))
+                    self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
         if cap is not None:
             self.call_bridge(["--set-clock", cap], quiet=True)
         self.emit_telemetry(uv_mv=uv, vram_mhz=vram or self.state.get("base_vram_mhz"))
@@ -1862,6 +1901,8 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         if not os.path.exists(BRIDGE_EXE):
             return None
         cmd = [BRIDGE_EXE]
+        if _ADLX_LEGACY_MODE:
+            cmd += ["--adlx-legacy"]
         if self.gpu_id is not None:
             cmd += ["--gpu", str(self.gpu_id)]
         cmd += ["--monitor", str(max(5, int(seconds) + 5)), str(max(50, int(interval_ms)))]
