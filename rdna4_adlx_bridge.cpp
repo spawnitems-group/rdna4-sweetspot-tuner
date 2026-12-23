@@ -11,6 +11,7 @@
 #include "SDK/Include/IGPUManualPowerTuning.h"
 #include "SDK/Include/IGPUManualFanTuning.h"
 #include "SDK/Include/IPerformanceMonitoring.h"
+#include "SDK/Include/IPerformanceMonitoring2.h"
 
 using namespace adlx;
 
@@ -98,6 +99,85 @@ static int PciBusFromUniqueId(adlx_int uid) {
     return (uid > 0) ? ((uid >> 8) & 0xFF) : -1;
 }
 
+// ADLX UniqueId is opaque. For the HAL use the official mapping, never a
+// bit-shift guess. Older bridges retain their legacy bus hint for v3 callers.
+static int MappedBus(IADLXGPU* gpu) {
+    auto mapping = g_ADLXHelp.GetAdlMapping();
+    adlx_int bus = -1, device = -1, function = -1;
+    return mapping && ADLX_SUCCEEDED(mapping->BdfFromADLXGPU(gpu, &bus, &device, &function)) ? bus : -1;
+}
+
+static bool Within(const ADLX_IntRange& range, long long value) {
+    return range.step > 0 && value >= range.minValue && value <= range.maxValue &&
+           (value - range.minValue) % range.step == 0;
+}
+
+static void PrintRange(const char* name, const ADLX_IntRange& r) {
+    std::cout << ", \"" << name << "_min\": " << r.minValue << ", \"" << name << "_max\": " << r.maxValue
+              << ", \"" << name << "_step\": " << r.step;
+}
+
+static void PrintCurve(const char* key, IADLXManualFanTuningStateList* states) {
+    std::cout << ", \"" << key << "\": [";
+    for (adlx_uint i = states->Begin(); i != states->End(); ++i) {
+        IADLXManualFanTuningStatePtr st;
+        adlx_int t = 0, sp = 0;
+        if (i != states->Begin()) std::cout << ", ";
+        if (ADLX_SUCCEEDED(states->At(i, &st)) && st != nullptr &&
+            ADLX_SUCCEEDED(st->GetTemperature(&t)) && ADLX_SUCCEEDED(st->GetFanSpeed(&sp)))
+            std::cout << "[" << t << ", " << sp << "]";
+        else std::cout << "null";
+    }
+    std::cout << "]";
+}
+
+// Report precisely which presets can be restored. Explicitly unsupported
+// timing control differs from a supported control with missing readback.
+static void PrintTimingSupport(IADLXManualVRAMTuning2* memory) {
+    adlx_bool supported = false;
+    ADLX_RESULT rc = memory->IsSupportedMemoryTiming(&supported);
+    if (ADLX_FAILED(rc)) return;
+    std::cout << ", \"timing_supported\": " << (supported ? "true" : "false");
+    if (!supported) return;
+    IADLXMemoryTimingDescriptionListPtr timings;
+    rc = memory->GetSupportedMemoryTimingDescriptionList(&timings);
+    if (ADLX_FAILED(rc) || timings == nullptr) return;
+    std::cout << ", \"timings\": [";
+    for (adlx_uint i = timings->Begin(); i != timings->End(); ++i) {
+        IADLXMemoryTimingDescriptionPtr item;
+        ADLX_MEMORYTIMING_DESCRIPTION timing = MEMORYTIMING_DEFAULT;
+        if (i != timings->Begin()) std::cout << ", ";
+        if (ADLX_SUCCEEDED(timings->At(i, &item)) && item != nullptr &&
+                ADLX_SUCCEEDED(item->GetDescription(&timing))) std::cout << int(timing);
+        else std::cout << "null";
+    }
+    std::cout << "]";
+}
+
+// Keys absent from this section are unavailable. A missing hotspot must
+// never be synthesized from edge temperature for thermal checks.
+static void PrintSensors(IADLXGPUMetrics* metrics, int uid, int bus, int request = 0) {
+    adlx_double x = 0;
+    adlx_int n = 0;
+    std::cout << "{\"status\":\"ok\",\"unique_id\":" << uid << ",\"pci_bus\":" << bus;
+    if (request) std::cout << ",\"request\":" << request;
+    adlx_int64 stamp = 0;
+    ADLX_RESULT stamped = metrics->TimeStamp(&stamp);
+    if (ADLX_SUCCEEDED(stamped)) std::cout << ",\"sample_ms\":" << stamp;
+    if (ADLX_SUCCEEDED(metrics->GPUHotspotTemperature(&x)) && x > 0) std::cout << ",\"hotspot_c\":" << x;
+    if (ADLX_SUCCEEDED(metrics->GPUTemperature(&x)) && x > 0) std::cout << ",\"temp_c\":" << x;
+    if (ADLX_SUCCEEDED(metrics->GPUTotalBoardPower(&x)) && x > 0) std::cout << ",\"power_w\":" << x;
+    if (ADLX_SUCCEEDED(metrics->GPUUsage(&x))) std::cout << ",\"busy_pct\":" << x;
+    if (ADLX_SUCCEEDED(metrics->GPUVRAM(&n))) std::cout << ",\"vram_used_mb\":" << n;
+    if (ADLX_SUCCEEDED(metrics->GPUVRAMClockSpeed(&n))) std::cout << ",\"vram_mhz\":" << n;
+    if (ADLX_SUCCEEDED(metrics->GPUClockSpeed(&n))) std::cout << ",\"gpu_mhz\":" << n;
+    if (ADLX_SUCCEEDED(metrics->GPUFanSpeed(&n))) std::cout << ",\"fan_rpm\":" << n;
+    if (ADLX_SUCCEEDED(metrics->GPUVoltage(&n))) std::cout << ",\"voltage_mv\":" << n;
+    IADLXGPUMetrics1Ptr ext(metrics);
+    if (ext != nullptr && ADLX_SUCCEEDED(ext->GPUMemoryTemperature(&x)) && x > 0) std::cout << ",\"memory_c\":" << x;
+    std::cout << "}" << std::endl;
+}
+
 std::string EscapeJson(const char* s) {
     if (!s) return "AMD Radeon RDNA 4 GPU";
     std::string out;
@@ -116,6 +196,8 @@ int main(int argc, char* argv[]) {
 
     std::string gpuSpec;
     bool forceLegacy = false;
+    int requiredBus = -1;
+    std::string requiredDevice;
     {
         char envBuf[16] = {};
         if (GetEnvironmentVariableA("RDNA4_ADLX_LEGACY", envBuf, sizeof(envBuf)) > 0 && std::string(envBuf) == "1") {
@@ -128,6 +210,10 @@ int main(int argc, char* argv[]) {
         if (a == "--adlx-legacy") {
             forceLegacy = true;
             argBase += 1;
+        } else if (a == "--bind" && argBase + 2 < argc) {
+            if (!ParseIntSafe(argv[argBase + 1], requiredBus) || requiredBus < 0 || requiredBus > 255) return 1;
+            requiredDevice = argv[argBase + 2];
+            argBase += 3;
         } else if (a == "--gpu" && argBase + 1 < argc) {
             gpuSpec = argv[argBase + 1];
             argBase += 2;
@@ -155,7 +241,8 @@ int main(int argc, char* argv[]) {
     // v3.5.34: If normal init fails or lists 0 GPUs on an older/AI AMD driver, re-exec a clean child process
     // with --adlx-legacy rather than calling Terminate() + InitializeWithIncompatibleDriver() in-process
     // (unloading & reloading amdadlx64.dll in the same process crashes with 0xC0000005 / 0xC0000374).
-    if (!forceLegacy && (ADLX_FAILED(res) || gpuCount() == 0)) {
+    // A bound write must never escape a supervisor timeout via a child process.
+    if (requiredBus < 0 && !forceLegacy && (ADLX_FAILED(res) || gpuCount() == 0)) {
         int childRc = ReexecLegacy(argc, argv);
         if (childRc >= 0) {
             std::cout.flush();
@@ -182,7 +269,7 @@ int main(int argc, char* argv[]) {
                       << ", tried normal and legacy-driver mode) - this AMD driver does not expose the card to ADLX\"}" << std::endl;
             exitCode = 1;
         } else if (cmd == "--list-gpus") {
-            std::cout << "{\"status\": \"ok\", \"adlx_legacy_mode\": " << (legacyInit ? "true" : "false") << ", \"gpus\": [";
+            std::cout << "{\"status\": \"ok\", \"hal\": 3, \"adlx_legacy_mode\": " << (legacyInit ? "true" : "false") << ", \"gpus\": [";
             bool first = true;
             for (adlx_uint i = 0; i < gpus->Size(); ++i) {
                 IADLXGPUPtr candidate;
@@ -203,6 +290,7 @@ int main(int argc, char* argv[]) {
                     first = false;
                     std::cout << "{\"index\": " << i
                               << ", \"unique_id\": " << uid
+                              << ", \"mapped_bus\": " << MappedBus(candidate)
                               << ", \"pci_bus\": " << PciBusFromUniqueId(uid)
                               << ", \"name\": \"" << EscapeJson(rawName) << "\""
                               << ", \"type\": \"" << GpuTypeName(gpuType) << "\""
@@ -278,6 +366,17 @@ int main(int argc, char* argv[]) {
             adlx_int gpuUid = -1;
             gpu->UniqueId(&gpuUid);
             int gpuBus = PciBusFromUniqueId(gpuUid);
+            if (requiredBus >= 0) {
+                const char* dev = nullptr;
+                ADLX_GPU_TYPE kind = GPUTYPE_UNDEFINED;
+                gpuBus = MappedBus(gpu);
+                if (gpuBus != requiredBus || gpuUid <= 0 || gpuSpec != "uid:" + std::to_string(gpuUid)
+                        || ADLX_FAILED(gpu->DeviceId(&dev)) || !dev || requiredDevice != dev
+                        || ADLX_FAILED(gpu->Type(&kind)) || kind != GPUTYPE_DISCRETE) {
+                    std::cout << "{\"error\":\"GPU identity changed\"}" << std::endl;
+                    return 1;
+                }
+            }
 
             IADLXGPUTuningServicesPtr tuningService;
             res = sys->GetGPUTuningServices(&tuningService);
@@ -285,7 +384,38 @@ int main(int argc, char* argv[]) {
                 std::cout << "{\"error\": \"Failed to get ADLX GPU Tuning Services\", \"code\": " << res << "}" << std::endl;
                 exitCode = 1;
             } else {
-                if (cmd == "--monitor" && cmdArgc >= 2) {
+                if (cmd == "--sample-pipe" && requiredBus >= 0 && cmdArgc == 1) {
+                    // Strictly demand-driven. No background samples to go stale.
+                    // EOF on the parent-owned pipe ends the helper even on parent death.
+                    IADLXPerformanceMonitoringServicesPtr perf;
+                    res = sys->GetPerformanceMonitoringServices(&perf);
+                    if (ADLX_FAILED(res) || perf == nullptr) {
+                        std::cout << "{\"error\":\"ADLX monitoring unavailable\"}" << std::endl;
+                        exitCode = 1;
+                    } else {
+                        IADLXGPUMetricsPtr warm;
+                        perf->GetCurrentGPUMetrics(gpu, &warm);
+                        Sleep(90);
+                        std::string line;
+                        while (std::getline(std::cin, line)) {
+                            int request = 0;
+                            IADLXGPUMetricsPtr metrics;
+                            if (!ParseIntSafe(line.c_str(), request) || request <= 0 || MappedBus(gpu) != requiredBus) {
+                                std::cout << "{\"error\":\"Invalid sensor request or GPU changed\"}" << std::endl;
+                                exitCode = 1;
+                                break;
+                            }
+                            res = perf->GetCurrentGPUMetrics(gpu, &metrics);
+                            if (ADLX_FAILED(res) || metrics == nullptr) {
+                                std::cout << "{\"error\":\"ADLX sensor error\"}" << std::endl;
+                                exitCode = 1;
+                                break;
+                            }
+                            PrintSensors(metrics, gpuUid, gpuBus, request);
+                        }
+                    }
+                }
+                else if (cmd == "--monitor" && cmdArgc >= 2) {
                     // --monitor <seconds> [interval_ms]: continuous low-overhead telemetry stream (one JSON line per sample)
                     // used by ADLXTelemetryStream (v3.5.29) to eliminate repeated --status process spawns & catch short boost peaks.
                     double secs = atof(cmdArgv[1]); int iv = cmdArgc >= 3 ? atoi(cmdArgv[2]) : 100;
@@ -299,6 +429,11 @@ int main(int argc, char* argv[]) {
                         while ((GetTickCount64() - t0) < (ULONGLONG)(secs * 1000)) {
                             IADLXGPUMetricsPtr m;
                             if (ADLX_SUCCEEDED(ps->GetCurrentGPUMetrics(gpu, &m)) && m != nullptr) {
+                                if (requiredBus >= 0) {
+                                    PrintSensors(m, gpuUid, gpuBus);
+                                    Sleep(iv);
+                                    continue;
+                                }
                                 adlx_int clk = 0, mv = 0, vclk = 0, fan = 0;
                                 adlx_double pw = 0, tbp = 0, hs = 0, edge = 0;
                                 m->GPUClockSpeed(&clk); m->GPUVoltage(&mv); m->GPUVRAMClockSpeed(&vclk);
@@ -327,6 +462,9 @@ int main(int argc, char* argv[]) {
 
                         IADLXGPUMetricsPtr metrics;
                         if (ADLX_SUCCEEDED(perfService->GetCurrentGPUMetrics(gpu, &metrics)) && metrics != nullptr) {
+                            if (requiredBus >= 0) {
+                                PrintSensors(metrics, gpuUid, gpuBus);
+                            } else {
                             adlx_double hotspot = 0.0;
                             adlx_double edgeTemp = 0.0;
                             adlx_double powerW = 0.0;
@@ -357,6 +495,7 @@ int main(int argc, char* argv[]) {
                                       << ", \"gfx_mhz\": " << gpuClock
                                       << ", \"vram_mhz\": " << vramClock
                                       << ", \"fan_rpm\": " << fanRpm << "}" << std::endl;
+                            }
                         } else {
                             std::cout << "{\"error\": \"GetCurrentGPUMetrics failed on " << gpuName << "\"}" << std::endl;
                             exitCode = 1;
@@ -378,36 +517,26 @@ int main(int argc, char* argv[]) {
                         IADLXManualGraphicsTuning2Ptr manualGfx(manualGfxIfc);
                         if (manualGfx != nullptr) {
                             ADLX_IntRange voltRange = {0, 0, 0};
-                            manualGfx->GetGPUVoltageRange(&voltRange);
-                            if (legacyAbs && voltRange.minValue > 0) {
-                                // RDNA 2/3: absolute max voltage. Stock = driver default (ADLX 2_1) – the range maximum
-                                // is only a fallback (on some cards the default sits below the maximum).
-                                int stockMv = voltRange.maxValue;
+                            res = manualGfx->GetGPUVoltageRange(&voltRange);
+                            bool absolute = voltRange.minValue > 0;
+                            adlx_int stockMv = 0;
+                            if (absolute) {
                                 IADLXManualGraphicsTuning2_1Ptr gfx21v(manualGfxIfc);
-                                adlx_int defMv = 0;
-                                if (gfx21v != nullptr && ADLX_SUCCEEDED(gfx21v->GetGPUVoltageDefault(&defMv)) && defMv >= voltRange.minValue && defMv <= voltRange.maxValue) stockMv = defMv;
-                                int targetMv = stockMv + uvOffset;
-                                if (targetMv < voltRange.minValue) {
-                                    std::cout << "{\"error\": \"Target voltage below driver minimum\", \"min_mv\": " << voltRange.minValue << ", \"stock_mv\": " << stockMv << "}" << std::endl;
-                                    exitCode = 1;
-                                } else {
-                                    res = manualGfx->SetGPUVoltage(targetMv);
-                                    if (ADLX_SUCCEEDED(res)) {
-                                        std::cout << "{\"status\": \"ok\", \"applied_uv_mv\": " << uvOffset << ", \"applied_abs_mv\": " << targetMv << ", \"stock_mv\": " << stockMv << "}" << std::endl;
-                                    } else {
-                                        std::cout << "{\"error\": \"SetGPUVoltage rejected by driver\", \"code\": " << res << "}" << std::endl;
-                                        exitCode = 1;
-                                    }
-                                }
-                            } else if (voltRange.minValue != 0 && uvOffset < voltRange.minValue) {
-                                std::cout << "{\"error\": \"Voltage offset below driver minimum\", \"min_mv\": " << voltRange.minValue << "}" << std::endl;
+                                if (!legacyAbs || gfx21v == nullptr || ADLX_FAILED(gfx21v->GetGPUVoltageDefault(&stockMv))
+                                        || !Within(voltRange, stockMv)) res = ADLX_FAIL;
+                            }
+                            long long target = static_cast<long long>(stockMv) + uvOffset;
+                            if (ADLX_FAILED(res) || legacyAbs != absolute || uvOffset > 0 || !Within(voltRange, target)) {
+                                std::cout << "{\"error\":\"Unknown factory voltage, wrong voltage model or value outside driver range\"}" << std::endl;
                                 exitCode = 1;
                             } else {
-                                res = manualGfx->SetGPUVoltage(uvOffset);
+                                res = manualGfx->SetGPUVoltage(static_cast<adlx_int>(target));
                                 if (ADLX_SUCCEEDED(res)) {
-                                    std::cout << "{\"status\": \"ok\", \"applied_uv_mv\": " << uvOffset << "}" << std::endl;
+                                    std::cout << "{\"status\":\"ok\",\"applied_uv_mv\":" << uvOffset;
+                                    if (absolute) std::cout << ",\"applied_abs_mv\":" << target << ",\"stock_mv\":" << stockMv;
+                                    std::cout << "}" << std::endl;
                                 } else {
-                                    std::cout << "{\"error\": \"SetGPUVoltage rejected by driver\", \"code\": " << res << "}" << std::endl;
+                                    std::cout << "{\"error\":\"SetGPUVoltage rejected by driver\",\"code\":" << res << "}" << std::endl;
                                     exitCode = 1;
                                 }
                             }
@@ -421,9 +550,40 @@ int main(int argc, char* argv[]) {
                     }
                     }
                 }
+                else if (requiredBus >= 0 && cmd == "--set-timing" && cmdArgc == 2) {
+                    // Used only when a GPU reset also changed the original timing.
+                    // NEVER select a timing by list index: the supported enum set is device-specific.
+                    int wanted = -1;
+                    IADLXInterfacePtr iface;
+                    bool applied = false;
+                    if (ParseIntSafe(cmdArgv[1], wanted) && wanted >= 0 &&
+                        ADLX_SUCCEEDED(tuningService->GetManualVRAMTuning(gpu, &iface)) && iface != nullptr) {
+                        IADLXManualVRAMTuning2Ptr memory(iface);
+                        IADLXMemoryTimingDescriptionListPtr timings;
+                        if (memory != nullptr && ADLX_SUCCEEDED(memory->GetSupportedMemoryTimingDescriptionList(&timings))
+                                && timings != nullptr) {
+                            for (adlx_uint i = timings->Begin(); i != timings->End(); ++i) {
+                                IADLXMemoryTimingDescriptionPtr item;
+                                ADLX_MEMORYTIMING_DESCRIPTION timing = MEMORYTIMING_DEFAULT;
+                                if (ADLX_SUCCEEDED(timings->At(i, &item)) && item != nullptr &&
+                                        ADLX_SUCCEEDED(item->GetDescription(&timing)) && int(timing) == wanted) {
+                                    // ADLX_SUCCEEDED is a macro and can evaluate a failed call repeatedly.
+                                    res = memory->SetMemoryTimingDescription(timing);
+                                    applied = ADLX_SUCCEEDED(res);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (applied) std::cout << "{\"status\":\"ok\"}" << std::endl;
+                    else {
+                        std::cout << "{\"error\":\"Memory timing unsupported or rejected\"}" << std::endl;
+                        exitCode = 1;
+                    }
+                }
                 else if (cmd == "--set-vram" && cmdArgc == 3) {
                     int vramFreq = 0, ftInt = 0;
-                    if (!ParseIntSafe(cmdArgv[1], vramFreq) || !ParseIntSafe(cmdArgv[2], ftInt)) {
+                    if (!ParseIntSafe(cmdArgv[1], vramFreq) || !ParseIntSafe(cmdArgv[2], ftInt) || ftInt < (requiredBus >= 0 ? -1 : 0) || ftInt > 1) {
                         std::cout << "{\"error\": \"Invalid VRAM arguments\"}" << std::endl;
                         exitCode = 1;
                     } else {
@@ -434,18 +594,19 @@ int main(int argc, char* argv[]) {
                         IADLXManualVRAMTuning2Ptr manualVram(manualVramIfc);
                         if (manualVram != nullptr) {
                             ADLX_IntRange freqRange = {0, 0, 0};
-                            manualVram->GetMaxVRAMFrequencyRange(&freqRange);
-                            if (freqRange.maxValue > 0 && vramFreq > freqRange.maxValue) {
-                                std::cout << "{\"error\": \"VRAM clock exceeds driver maximum\", \"max_mhz\": " << freqRange.maxValue << "}" << std::endl;
+                            res = manualVram->GetMaxVRAMFrequencyRange(&freqRange);
+                            if (ADLX_FAILED(res) || !Within(freqRange, vramFreq)) {
+                                std::cout << "{\"error\": \"VRAM clock outside driver range or step\", \"max_mhz\": " << freqRange.maxValue << "}" << std::endl;
                                 exitCode = 1;
                             } else {
                                 ADLX_MEMORYTIMING_DESCRIPTION desc = fastTiming ? MEMORYTIMING_FAST_TIMING : MEMORYTIMING_DEFAULT;
-                                manualVram->SetMemoryTimingDescription(desc);
-                                res = manualVram->SetMaxVRAMFrequency(vramFreq);
+                                // -1 preserves the exact original timing (including non-standard presets).
+                                if (ftInt != -1) res = manualVram->SetMemoryTimingDescription(desc);
+                                if (ADLX_SUCCEEDED(res)) res = manualVram->SetMaxVRAMFrequency(vramFreq);
                                 if (ADLX_SUCCEEDED(res)) {
                                     std::cout << "{\"status\": \"ok\", \"vram_mhz\": " << vramFreq << ", \"fast_timing\": " << fastTiming << "}" << std::endl;
                                 } else {
-                                    std::cout << "{\"error\": \"SetMaxVRAMFrequency rejected by driver\", \"code\": " << res << "}" << std::endl;
+                                    std::cout << "{\"error\": \"Memory timing or frequency rejected by driver\", \"code\": " << res << "}" << std::endl;
                                     exitCode = 1;
                                 }
                             }
@@ -470,8 +631,8 @@ int main(int argc, char* argv[]) {
                         IADLXManualPowerTuningPtr manualPower(manualPowerIfc);
                         if (manualPower != nullptr) {
                             ADLX_IntRange plRange = {0, 0, 0};
-                            manualPower->GetPowerLimitRange(&plRange);
-                            if ((plRange.minValue != 0 || plRange.maxValue != 0) && (powerPct < plRange.minValue || powerPct > plRange.maxValue)) {
+                            res = manualPower->GetPowerLimitRange(&plRange);
+                            if (ADLX_FAILED(res) || !Within(plRange, powerPct)) {
                                 std::cout << "{\"error\": \"Power limit outside driver range\", \"min_pct\": " << plRange.minValue
                                           << ", \"max_pct\": " << plRange.maxValue << "}" << std::endl;
                                 exitCode = 1;
@@ -536,23 +697,32 @@ int main(int argc, char* argv[]) {
                                     pos = comma + 1;
                                 }
                                 adlx_uint count = states->Size();
+                                int zr = 0;
+                                bool validZero = ParseIntSafe(cmdArgv[1], zr) && (zr == 0 || (zr == 1 && zeroSupported));
+                                ADLX_IntRange speedRange = {}, tempRange = {};
+                                bool validRanges = ADLX_SUCCEEDED(manualFan->GetFanTuningRanges(&speedRange, &tempRange));
                                 if (pts.size() != count) {
                                     std::cout << "{\"error\": \"Fan curve needs exactly " << count << " points\"}" << std::endl;
                                     exitCode = 1;
                                 } else {
-                                    for (adlx_uint i = 0; i < count; ++i) {
-                                        IADLXManualFanTuningStatePtr st;
-                                        if (ADLX_SUCCEEDED(states->At(states->Begin() + i, &st)) && st != nullptr) {
-                                            st->SetTemperature(pts[i].first);
-                                            st->SetFanSpeed(pts[i].second);
+                                    res = count && validZero && validRanges ? ADLX_OK : ADLX_FAIL;
+                                    for (adlx_uint i = 0; i < count && ADLX_SUCCEEDED(res); ++i) {
+                                        if (!Within(tempRange, pts[i].first) || !Within(speedRange, pts[i].second)
+                                                || (i && (pts[i-1].first >= pts[i].first || pts[i-1].second > pts[i].second))) {
+                                            res = ADLX_INVALID_ARGS;
+                                            break;
                                         }
+                                        IADLXManualFanTuningStatePtr st;
+                                        res = states->At(states->Begin() + i, &st);
+                                        if (st == nullptr) res = ADLX_FAIL;
+                                        if (ADLX_SUCCEEDED(res)) res = st->SetTemperature(pts[i].first);
+                                        if (ADLX_SUCCEEDED(res)) res = st->SetFanSpeed(pts[i].second);
                                     }
                                     adlx_int errorIndex = -1;
-                                    res = manualFan->IsValidFanTuningStates(states, &errorIndex);
+                                    if (ADLX_SUCCEEDED(res)) res = manualFan->IsValidFanTuningStates(states, &errorIndex);
                                     if (ADLX_SUCCEEDED(res)) res = manualFan->SetFanTuningStates(states);
+                                    if (ADLX_SUCCEEDED(res) && zeroSupported) res = manualFan->SetZeroRPMState(zr == 1);
                                     if (ADLX_SUCCEEDED(res)) {
-                                        int zr = 0;
-                                        if (zeroSupported && ParseIntSafe(cmdArgv[1], zr)) manualFan->SetZeroRPMState(zr == 1);
                                         std::cout << "{\"status\": \"ok\", \"fan_points\": " << count << "}" << std::endl;
                                     } else {
                                         std::cout << "{\"error\": \"Fan curve rejected by driver\", \"code\": " << res
@@ -574,17 +744,69 @@ int main(int argc, char* argv[]) {
                     // Driver ranges + factory defaults, used by the tuner to (a) detect absolute-voltage cards (RDNA 2/3:
                     // volt min > 0), (b) take the real stock VRAM clock (idle telemetry reads ~100 MHz) and (c) never
                     // search above the driver's VRAM maximum.
-                    std::cout << "{\"status\": \"ok\"";
+                    std::cout << "{\"status\": \"ok\", \"unique_id\": " << gpuUid << ", \"pci_bus\": " << gpuBus;
+                    if (requiredBus >= 0) {
+                        IADLXInterfacePtr fIfc;
+                        if (ADLX_SUCCEEDED(tuningService->GetManualFanTuning(gpu, &fIfc)) && fIfc != nullptr) {
+                            IADLXManualFanTuningPtr fan(fIfc);
+                            IADLXManualFanTuningStateListPtr states;
+                            ADLX_IntRange speed = {}, temp = {};
+                            adlx_bool zeroSupported = false, zero = false;
+                            if (fan != nullptr && ADLX_SUCCEEDED(fan->GetFanTuningRanges(&speed, &temp))
+                                    && ADLX_SUCCEEDED(fan->IsSupportedZeroRPM(&zeroSupported))
+                                    && (!zeroSupported || ADLX_SUCCEEDED(fan->GetZeroRPMState(&zero)))
+                                    && ADLX_SUCCEEDED(fan->GetFanTuningStates(&states)) && states != nullptr) {
+                                PrintRange("fan_temp", temp);
+                                PrintRange("fan_speed", speed);
+                                std::cout << ", \"zero_rpm\": " << (zero ? 1 : 0);
+                                PrintCurve("curve", states);
+                                IADLXManualFanTuning1Ptr fan1(fIfc);
+                                IADLXManualFanTuningStateListPtr defaults;
+                                adlx_bool zeroDefault = false;
+                                if (fan1 != nullptr &&
+                                    (!zeroSupported || ADLX_SUCCEEDED(fan1->GetDefaultZeroRPMState(&zeroDefault))) &&
+                                    ADLX_SUCCEEDED(fan1->GetDefaultFanTuningStates(&defaults)) && defaults != nullptr) {
+                                    std::cout << ", \"zero_default\": " << (zeroDefault ? 1 : 0);
+                                    PrintCurve("curve_default", defaults);
+                                }
+                            }
+                        }
+                    }
+                    adlx_bool factory = false;
+                    if (ADLX_SUCCEEDED(tuningService->IsAtFactory(gpu, &factory)))
+                        std::cout << ", \"at_factory\": " << (factory ? "true" : "false");
+                    IADLXInterfacePtr pIfc;
+                    if (ADLX_SUCCEEDED(tuningService->GetManualPowerTuning(gpu, &pIfc)) && pIfc != nullptr) {
+                        IADLXManualPowerTuningPtr power(pIfc);
+                        adlx_int cur = 0;
+                        if (power != nullptr && ADLX_SUCCEEDED(power->GetPowerLimit(&cur)))
+                            std::cout << ", \"power_cur\": " << cur;
+                        ADLX_IntRange pr = {};
+                        if (power != nullptr && ADLX_SUCCEEDED(power->GetPowerLimitRange(&pr))) PrintRange("power", pr);
+                        IADLXManualPowerTuning1Ptr power1(pIfc);
+                        if (power1 != nullptr && ADLX_SUCCEEDED(power1->GetPowerLimitDefault(&cur)))
+                            std::cout << ", \"power_default\": " << cur;
+                    }
                     IADLXInterfacePtr gIfc;
                     if (ADLX_SUCCEEDED(tuningService->GetManualGFXTuning(gpu, &gIfc)) && gIfc != nullptr) {
                         IADLXManualGraphicsTuning2Ptr g2(gIfc);
                         if (g2 != nullptr) {
                             ADLX_IntRange vr = {0, 0, 0}; adlx_int vc = 0, vd = 0;
-                            g2->GetGPUVoltageRange(&vr); g2->GetGPUVoltage(&vc);
+                            if (ADLX_FAILED(g2->GetGPUVoltageRange(&vr))) vr = {};
+                            bool hasVolt = ADLX_SUCCEEDED(g2->GetGPUVoltage(&vc));
                             IADLXManualGraphicsTuning2_1Ptr g21(gIfc);
                             bool hv = g21 != nullptr && ADLX_SUCCEEDED(g21->GetGPUVoltageDefault(&vd));
-                            std::cout << ", \"volt_min\": " << vr.minValue << ", \"volt_max\": " << vr.maxValue << ", \"volt_cur\": " << vc
-                                      << ", \"volt_default\": " << (hv ? vd : vc);
+                            ADLX_IntRange cr = {};
+                            adlx_int clk = 0;
+                            if (requiredBus >= 0 && ADLX_SUCCEEDED(g2->GetGPUMinFrequency(&clk)))
+                                std::cout << ", \"clock_floor\": " << clk;
+                            if (ADLX_SUCCEEDED(g2->GetGPUMaxFrequencyRange(&cr))) PrintRange("clock", cr);
+                            if (ADLX_SUCCEEDED(g2->GetGPUMaxFrequency(&clk))) std::cout << ", \"clock_cur\": " << clk;
+                            if (g21 != nullptr && ADLX_SUCCEEDED(g21->GetGPUMaxFrequencyDefault(&clk)))
+                                std::cout << ", \"clock_default\": " << clk;
+                            PrintRange("volt", vr);
+                            std::cout << ", \"volt_cur\": " << (hasVolt ? std::to_string(vc) : "null")
+                                      << ", \"volt_has_default\": " << (hv ? "true" : "false") << ", \"volt_default\": " << (hv ? vd : vc);
                         }
                     }
                     IADLXInterfacePtr mIfc;
@@ -592,10 +814,16 @@ int main(int argc, char* argv[]) {
                         IADLXManualVRAMTuning2Ptr m2(mIfc);
                         if (m2 != nullptr) {
                             ADLX_IntRange mr = {0, 0, 0}; adlx_int mc = 0, md = 0;
-                            m2->GetMaxVRAMFrequencyRange(&mr); m2->GetMaxVRAMFrequency(&mc);
+                            if (ADLX_FAILED(m2->GetMaxVRAMFrequencyRange(&mr))) mr = {};
+                            bool hasMem = ADLX_SUCCEEDED(m2->GetMaxVRAMFrequency(&mc));
+                            if (requiredBus >= 0) PrintTimingSupport(m2);
+                            ADLX_MEMORYTIMING_DESCRIPTION timing = MEMORYTIMING_DEFAULT;
+                            if (ADLX_SUCCEEDED(m2->GetMemoryTimingDescription(&timing)))
+                                std::cout << ", \"timing_cur\": " << int(timing);
                             IADLXManualVRAMTuning2_1Ptr m21(mIfc);
                             bool hm = m21 != nullptr && ADLX_SUCCEEDED(m21->GetMaxVRAMFrequencyDefault(&md));
-                            std::cout << ", \"vram_min\": " << mr.minValue << ", \"vram_max\": " << mr.maxValue << ", \"vram_cur\": " << mc
+                            PrintRange("vram", mr);
+                            std::cout << ", \"vram_cur\": " << (hasMem ? std::to_string(mc) : "null")
                                       << ", \"vram_default\": " << (hm ? md : 0);
                         }
                     }
@@ -611,7 +839,7 @@ int main(int argc, char* argv[]) {
                             ADLX_IntRange r = {0, 0, 0};
                             adlx_int cur = 0, def = 0;
                             res = manualGfx->GetGPUMaxFrequencyRange(&r);
-                            manualGfx->GetGPUMaxFrequency(&cur);
+                            if (ADLX_SUCCEEDED(res)) res = manualGfx->GetGPUMaxFrequency(&cur);
                             IADLXManualGraphicsTuning2_1Ptr gfx21(manualGfxIfc);
                             bool hasDef = (gfx21 != nullptr) && ADLX_SUCCEEDED(gfx21->GetGPUMaxFrequencyDefault(&def));
                             if (!ADLX_SUCCEEDED(res)) {
@@ -623,10 +851,12 @@ int main(int argc, char* argv[]) {
                                           << ", \"default\": " << (hasDef ? def : cur) << ", \"has_default\": " << (hasDef ? "true" : "false") << "}" << std::endl;
                             } else {
                                 int v = 0;
+                                adlx_int floor = 0;
+                                bool hasFloor = r.minValue > 0 && ADLX_SUCCEEDED(manualGfx->GetGPUMinFrequency(&floor));
                                 if (!ParseIntSafe(cmdArgv[1], v)) {
                                     std::cout << "{\"error\": \"Invalid max frequency argument\"}" << std::endl;
                                     exitCode = 1;
-                                } else if (v < r.minValue || v > r.maxValue) {
+                                } else if (!Within(r, v) || (hasFloor && v < floor)) {
                                     std::cout << "{\"error\": \"Max frequency outside driver range\", \"min\": " << r.minValue << ", \"max\": " << r.maxValue << "}" << std::endl;
                                     exitCode = 1;
                                 } else {
@@ -646,10 +876,12 @@ int main(int argc, char* argv[]) {
                 }
                 else if (cmd == "--reset") {
                     res = tuningService->ResetToFactory(gpu);
-                    if (ADLX_SUCCEEDED(res)) {
-                        std::cout << "{\"status\": \"ok\", \"action\": \"reset_to_factory\", \"gpu_name\": \"" << gpuName << "\"}" << std::endl;
+                    adlx_bool factory = false;
+                    if (ADLX_SUCCEEDED(res)) res = tuningService->IsAtFactory(gpu, &factory);
+                    if (ADLX_SUCCEEDED(res) && factory) {
+                        std::cout << "{\"status\": \"ok\", \"action\": \"reset_to_factory\", \"at_factory\": true, \"gpu_name\": \"" << gpuName << "\"}" << std::endl;
                     } else {
-                        std::cout << "{\"error\": \"ResetToFactory failed\", \"code\": " << res << "}" << std::endl;
+                        std::cout << "{\"error\": \"Factory reset unconfirmed\", \"code\": " << res << "}" << std::endl;
                         exitCode = 1;
                     }
                 }

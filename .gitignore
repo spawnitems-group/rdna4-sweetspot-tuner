@@ -63,3 +63,8 @@ stability_reports/
 *Token*.txt
 *token*.txt
 keys.dat
+
+# v4 local build artifacts
+SweetSpot.spec
+*.pending
+*.report

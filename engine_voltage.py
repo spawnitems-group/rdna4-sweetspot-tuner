@@ -1,6 +1,8 @@
 """Smart engine, part 2: boost-clock cap, core-voltage search and validation (split out of smart_engine.py in v3.5.33, code unchanged)."""
 import time
 
+from gpu_evidence import outcome
+
 from engine_common import (  # noqa: F401
     ENGINE_VERSION,
     MAX_HOTSPOT_C,
@@ -184,9 +186,18 @@ class EngineVoltageMixin:
             return {"ok": None, "why": "test engine rdna4_stress missing", "rounds": 0}
         self.hang_guard()
         self.check_tests = {}
+        self._validating = True
+        self.check_ai = "not run"
+        self.check_writes = "not confirmed"
+        self.check_readbacks = []
+        self.covered = set()
         try:
-            return self._validate_body(uv=uv, vram=vram, power=power, cap=cap, minutes=minutes, label=label)
+            result = self._validate_body(uv=uv, vram=vram, power=power, cap=cap, minutes=minutes, label=label)
+            result.update(coverage=len(self.covered), ai=self.check_ai, cap=cap,
+                          writes=self.check_writes, readbacks=self.check_readbacks)
+            return result
         finally:
+            self._validating = False
             if self.load_profile().get("probe"):
                 self.save_profile(probe=None)
 
@@ -196,6 +207,7 @@ class EngineVoltageMixin:
         self.est = {"selfcheck": 60, "check": minutes * 60 + self.cfg["preheat_s"] * 0.6 + self.cfg["cold_boost_s"] + 60}
         self.stage, self.stage_t0 = None, time.time()
         self.enter("selfcheck")
+        self.vram_oc, self.cap = False, None
         ok = self.selfcheck()
         if ok == "aborted" or self.stopped():
             return {"ok": None, "why": "stopped", "rounds": 0}
@@ -208,13 +220,31 @@ class EngineVoltageMixin:
         self.enter("check")
         self.vram_oc = vram is not None
         self.cap = cap
-        self.apply(int(uv or 0), int(vram) if vram is not None else self.base_vram)
-        if power is not None:
-            self.p.smart_set_power(int(power))
+        if self.apply(int(uv or 0), int(vram) if vram is not None else self.base_vram) is not True:
+            return {"ok": None, "why": getattr(self.p, "last_apply_error", "") or "profile not confirmed", "rounds": 0}
+        if power is not None and self.p.smart_set_power(int(power)) is not True:
+            return {"ok": None, "why": "power limit not confirmed", "rounds": 0}
+        self.check_writes = "voltage" + (", memory" if vram is not None else "") + (
+            ", clock" if cap is not None else "") + (", power" if power is not None else "")
+        if minutes < 5:
+            self.log("[CHECK] Partial check only. A complete stability verdict requires at least five minutes.")
+        confirm = getattr(self.p, "confirm_profile", None)
+        def confirmed():
+            if not confirm:
+                return False
+            ok = confirm(int(uv or 0), vram, cap)
+            self.check_readbacks[1:] = [getattr(self.p, "check_readback", "unavailable")]
+            return ok is True
+        if not confirmed():
+            return {"ok": None, "why": "profile readback mismatch", "rounds": 0}
         self.log(f"Stability check of {label}: {int(uv or 0):+d} mV | VRAM {vram or self.base_vram} MHz | power limit "
                  f"{int(power or 0):+d} %{' | clock cap ' + str(cap) if cap is not None else ''} – {minutes} min, every load hot ...")
         pr = self.preheat("stability check")
-        if pr["verdict"] not in ("pass", "aborted", "thermal"):
+        if pr["verdict"] == "thermal" and self.p.smart_cooldown(70, 60) is True:
+            if not confirmed():
+                return {"ok": None, "why": "profile changed during cooldown", "rounds": 0}
+            pr = self.preheat("stability check retry")
+        if pr["verdict"] != "pass":
             return self._check_fail("preheat (game load)", pr, 0)
         plan = [("screen", "mixed screen (boost, load jumps, AI cycles, RT)", max(20, self.cfg["screen_s"] * 3), []),
                 ("suite", "full suite (all engines)", 120, []),
@@ -223,12 +253,14 @@ class EngineVoltageMixin:
                 ("gfxburst", "game load with frame-time spikes", 30, []),
                 ("ai", "AI probe (hipBLASLt FP16/FP8/INT8 / PyTorch)", 30, None)]
         t_end, rounds, hot, ai = time.time() + minutes * 60, 0, [], None
-        self.check_tests = {}     # v3.5.33: per-test tally for the stability report (check_report.py)
+        required = {test for test, _, _, _ in plan if test != "ai"} | {"boost", "idlejump"}
 
-        def tally(name, r, verdict=None, text=""):
+        def tally(name, r, verdict=None, text="", minimum=0):
             t = self.check_tests.setdefault(name, {"runs": 0, "passed": 0, "errors": 0, "hot_max": 0, "clk_max": 0,
                                                    "pwr_max": 0, "gbps_min": 0, "gbps_max": 0, "seconds": 0, "last": ""})
             v = verdict or r.get("verdict")
+            t["min_seconds"] = max(minimum, t.get("min_seconds", 0))
+            t["checks"] = t.get("checks", 0) + int(r.get("checks") or 0)
             t["runs"] += 1
             t["passed"] += v == "pass"
             t["errors"] += int(r.get("errors") or 0) if v in ("fail", "crash") else 0
@@ -241,56 +273,82 @@ class EngineVoltageMixin:
                 t["gbps_min"] = min(t["gbps_min"] or g, g)
                 t["gbps_max"] = max(t["gbps_max"], g)
             t["last"] = text or (v if v != "fail" else self.short(r))
-        while time.time() < t_end and not self.stopped():
-            rounds += 1
-            for test, name, sec, extra in plan:
-                if time.time() >= t_end or self.stopped():
-                    break
-                sec = int(min(sec, max(10, t_end - time.time())))
-                if test == "ai":
-                    if ai is False:
+        def stage(test, name, sec, minimum, extra=None):
+            for attempt in range(2):
+                if self.stopped():
+                    return {"ok": None, "why": "stopped", "rounds": rounds}
+                if not confirmed():
+                    return {"ok": None, "why": f"{name}: profile readback mismatch", "rounds": rounds}
+                r = self.run(test, sec, extra, hot=test != "idlejump")
+                if r.get("verdict") == "pass" and outcome(r.get("rc"), r, test, sec, self.pci_bus) != "pass":
+                    r = dict(r, verdict="unusable", note="missing, short or mismatched stress result")
+                tally(name, r, minimum=minimum, text="partial" if r["verdict"] == "pass" and sec < minimum else "")
+                if r.get("hot_max"):
+                    hot.append(r["hot_max"])
+                self.log(f"    {name}: {self.short(r)}")
+                if r["verdict"] == "thermal" and not attempt:
+                    if self.p.smart_cooldown(55 if test in ("boost", "idlejump") else 70, 60) is True:
                         continue
-                    v, text = self.ai_probe(sec)
+                if r["verdict"] != "pass":
+                    return self._check_fail(name, r, rounds)
+                if sec >= minimum:
+                    self.covered.add(test)
+                return None
+
+        while time.time() < t_end and not self.stopped():
+            finished = True
+            for test, name, minimum, extra in plan:
+                remaining = int(t_end - time.time())
+                if test == "ai":
+                    if remaining <= 0 or ai is False:
+                        continue
+                    if not confirmed():
+                        return {"ok": None, "why": "profile readback mismatch before AI", "rounds": rounds}
+                    v, text = self.ai_probe(min(minimum, max(10, remaining)))
+                    self.check_ai = f"{v} ({text or 'optional'})"
                     if v == "skip":
                         ai = False
-                        self.log(f"    AI probe not used ({text or 'no ROCm/PyTorch'}).")
+                        self.log(f"    AI probe skipped ({text or 'unavailable'}).")
                         continue
                     ai = True
                     tally(name, {}, v, text)
-                    self.log(f"    round {rounds} · {name}: {v.upper()} – {text}")
-                    if v == "fail":
-                        return self._check_fail(name, {"verdict": "fail"}, rounds, text)
+                    if v != "pass":
+                        return self._check_fail(name, {"verdict": v}, rounds, text)
                     continue
-                r = self.run(test, sec, extra)
-                tally(name, r)
-                if r.get("hot_max"):
-                    hot.append(r["hot_max"])
-                self.log(f"    round {rounds} · {name}: {self.short(r)}")
-                if r["verdict"] == "thermal":
-                    self.log("[!] Hotspot limit reached – short cooling pause (improve the airflow or the fan curve).")
-                    self.p.smart_cooldown(70, 60)
-                    continue
-                if r["verdict"] != "pass":
-                    return self._check_fail(name, r, rounds)
+                if remaining <= 0 or self.stopped():
+                    finished = False
+                    break
+                sec = min(minimum, max(10, remaining))
+                failure = stage(test, name, sec, minimum, extra)
+                if failure:
+                    return failure
+                if sec < minimum:
+                    finished = False
+                    break
+            if finished:
+                rounds += 1
+            else:
+                break
         if self.stopped():
             return {"ok": None, "why": "stopped", "rounds": rounds}
-        self.p.smart_cooldown(55, 90)
-        r = self.run("boost", self.cfg["cold_boost_s"])
-        tally("cold boost (idle -> light load, highest clock)", r)
-        self.log(f"    cold boost (idle -> light load, highest clock): {self.short(r)}")
-        if r["verdict"] not in ("pass", "thermal"):
-            return self._check_fail("cold boost", r, rounds)
-        r_ij = self.run("idlejump", min(18, max(10, self.cfg["cold_boost_s"])), hot=False)
-        if r_ij["verdict"] != "unusable":
-            tally("deep idle -> load jump (Alt-Tab / menus)", r_ij)
-            self.log(f"    deep idle -> load jump (Alt-Tab / menus): {self.short(r_ij)}")
-            if r_ij["verdict"] not in ("pass", "thermal"):
-                return self._check_fail("idlejump", r_ij, rounds)
+        if self.p.smart_cooldown(55, 90) is not True:
+            return {"ok": None, "why": "cooldown not confirmed", "rounds": rounds}
+        for test, name, sec in (("boost", "cold boost (idle -> light load, highest clock)", self.cfg["cold_boost_s"]),
+                                ("idlejump", "deep idle -> load jump (Alt-Tab / menus)", min(18, max(10, self.cfg["cold_boost_s"])))):
+            failure = stage(test, name, sec, sec)
+            if failure:
+                return failure
+        if not confirmed():
+            return {"ok": None, "why": "profile changed during check", "rounds": rounds}
+        missing = sorted(required - self.covered)
+        if self.stopped() or minutes < 5 or missing or not rounds:
+            return {"ok": None, "why": f"Partial check ({len(self.covered)}/7). Missing: {', '.join(missing) or 'full round'}",
+                    "rounds": rounds}
         return {"ok": True, "why": "", "rounds": rounds, "hot_max": round(max(hot or [0]))}
 
     def _check_fail(self, name, r, rounds, text=""):
-        if r.get("verdict") == "crash":
-            self.p.smart_reset()
+        if r.get("verdict") not in ("fail", "crash"):
+            return {"ok": None, "why": f"{name}: {text or self.short(r)} ({len(self.covered)}/7)", "rounds": rounds}
         return {"ok": False, "why": f"{name}: {text or self.short(r)}", "rounds": rounds, "verdict": r.get("verdict")}
 
     def core_floor(self, vram):

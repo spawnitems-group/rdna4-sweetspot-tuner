@@ -164,6 +164,9 @@ def get_od_ranges(device_path):
             ranges["vo_max"] = int(m_vo.group(2))
         # current max memory clock (= stock right after a reset). Linux reports the real memory clock, which is half
         # the "effective" value Adrenalin shows on Windows for GDDR6 (e.g. 1250 here = 2500 there).
+        uv = re.search(r"OD_(?:VO|VDDGFX_OFFSET):\s*(-?\d+)\s*mV", content, re.I)
+        if uv:
+            ranges["uv_cur"] = int(uv.group(1))
         m_mc = re.search(r"OD_MCLK:\s*\n\s*0:\s*\d+\s*Mhz\s*\n\s*1:\s*(\d+)\s*Mhz", content, re.I)
         if m_mc:
             ranges["mclk_cur"] = int(m_mc.group(1))
@@ -321,7 +324,12 @@ class RDNA4LinuxSysfsBridge:
         r = get_od_ranges(self.device) if self.device else {}
         if r and uv_mv < r["vo_min"]:
             return {"error": f"Voltage offset below driver minimum ({r['vo_min']} mV)"}
-        return self._write_od([f"vo {int(uv_mv)}"])
+        result = self._write_od([f"vo {int(uv_mv)}"])
+        if result.get("status") == "ok":
+            current = get_od_ranges(self.device).get("uv_cur")
+            if current is not None and current != int(uv_mv):
+                return {"error": f"Voltage offset {uv_mv} mV did not take effect ({current} mV)"}
+        return result
 
     def set_vram(self, vram_mhz):
         target = int(vram_mhz)
@@ -335,13 +343,13 @@ class RDNA4LinuxSysfsBridge:
         # can accept a write without applying it (leaving MCLK at stock for the whole soak). Read back mclk_cur
         # and retry once after a brief settle if it did not stick.
         cur = get_od_ranges(self.device).get("mclk_cur")
-        if cur is not None and int(cur) != target:
+        if cur is None or int(cur) != target:
             time.sleep(0.6)
             res = self._write_od([f"m 1 {target}"])
             if "error" in res:
                 return res
             cur2 = get_od_ranges(self.device).get("mclk_cur")
-            if cur2 is not None and int(cur2) != target:
+            if cur2 is None or int(cur2) != target:
                 return {"error": f"VRAM clock {target} MHz did not take effect (driver kept {cur2} MHz)"}
         return res
 
@@ -411,7 +419,12 @@ class RDNA4LinuxSysfsBridge:
         if not info.get("supported"):
             return {"error": "Boost-clock cap not supported by this kernel/GPU"}
         v = max(info["min"], min(info["max"], int(value)))
-        return self._write_od([f"s {v}"] if info["mode"] == "offset" else [f"s 1 {v}"])
+        if v != int(value):
+            return {"error": "Clock cap outside supported range"}
+        result = self._write_od([f"s {v}"] if info["mode"] == "offset" else [f"s 1 {v}"])
+        if result.get("status") == "ok" and self.clock_cap_info().get("current") != v:
+            return {"error": "Clock cap readback mismatch"}
+        return result
 
     def apply_tuning(self, uv_mv, vram_mhz):
         res = self.set_uv(uv_mv)
@@ -430,18 +443,59 @@ class RDNA4LinuxSysfsBridge:
         if default <= 0:
             return {"error": "power1_cap_default not available"}
         target = int(default * (100 + int(percent)) / 100)
-        if cap_max:
-            target = min(target, cap_max)
-        if cap_min:
-            target = max(target, cap_min)
+        if (cap_max and target > cap_max) or (cap_min and target < cap_min):
+            return {"error": "Requested power cap outside driver range"}
+        return self._write_power_cap(target)
+
+    def power_matches(self, percent):
+        if not self.hwmon:
+            return False
+        default = read_int(os.path.join(self.hwmon, "power1_cap_default"))
+        actual = read_int(os.path.join(self.hwmon, "power1_cap"))
+        return default > 0 and actual > 0 and actual == int(default * (100 + int(percent)) / 100)
+
+    def _write_power_cap(self, target):
+        if self._check(need_root=True) or not self.hwmon or target <= 0:
+            return {"error": "Cannot restore power cap"}
         try:
             with open(os.path.join(self.hwmon, "power1_cap"), "w") as f:
                 f.write(str(target))
-            return {"status": "ok", "power_cap_w": target // 1000000}
+            actual = read_int(os.path.join(self.hwmon, "power1_cap"))
+            if actual != target:
+                return {"error": f"Power cap readback {actual} differs from {target}"}
+            return {"status": "ok", "power_cap_w": actual // 1000000}
         except Exception as e:
             return {"error": f"Failed to write power1_cap ({e})"}
 
-    def reset(self):
+    def snapshot_tuning(self):
+        """Refuse the transient check if its changes cannot be reversed."""
+        if self._check() or not self.hwmon or self.pci_bus < 0:
+            return None
+        lim = get_od_ranges(self.device)
+        clock = self.clock_cap_info()
+        cap = read_int(os.path.join(self.hwmon, "power1_cap"))
+        if ("uv_cur" not in lim or not lim.get("mclk_cur") or cap <= 0
+                or not clock.get("supported") or clock.get("current") is None):
+            return None
+        return (self.pci_slot, self.pci_bus, lim["uv_cur"], lim["mclk_cur"], clock["current"], cap)
+
+    def restore_tuning(self, snapshot):
+        if not snapshot or snapshot[:2] != (self.pci_slot, self.pci_bus):
+            return {"error": "GPU changed"}
+        _, _, uv, mem, clock, cap = snapshot
+        try:
+            for fn, args in ((self.reset, ()), (self.set_uv, (uv,)), (self.set_vram, (mem,)),
+                             (self.set_clock_cap, (clock,)), (self._write_power_cap, (cap,))):
+                res = fn(*args)
+                if res.get("status") != "ok" or "error" in res:
+                    raise RuntimeError(f"{fn.__name__} failed")
+            if self.snapshot_tuning() != snapshot:
+                raise RuntimeError("Readback mismatch")
+            return {"status": "ok"}
+        except Exception as exc:
+            return {"error": str(exc), "fallback_reset": self.reset()}
+
+    def reset(self, expected_memory=None):
         err = self._check(need_root=True)
         if err:
             return err
@@ -451,14 +505,20 @@ class RDNA4LinuxSysfsBridge:
                 f.flush()
                 f.write("c\n")
                 f.flush()
-            if self.hwmon:
-                default = read_int(os.path.join(self.hwmon, "power1_cap_default"))
-                if default > 0:
-                    try:
-                        with open(os.path.join(self.hwmon, "power1_cap"), "w") as f:
-                            f.write(str(default))
-                    except Exception:
-                        pass
+            if not self.hwmon:
+                return {"error": "OverDrive reset but power cap cannot be checked"}
+            if not os.path.exists(os.path.join(self.hwmon, "power1_cap")):
+                return {"error": "OverDrive reset but power cap unavailable"}
+            power = self.set_power_limit(0)
+            if power.get("status") != "ok" or not self.power_matches(0):
+                return {"error": f"OverDrive reset but power reset failed: {power}"}
+            if expected_memory is not None:
+                lim = get_od_ranges(self.device)
+                clock = self.clock_cap_info()
+                if (lim.get("uv_cur") != 0 or lim.get("mclk_cur") != expected_memory
+                        or not clock.get("supported") or clock.get("current") is None
+                        or (clock.get("mode") == "offset" and clock["current"] != 0)):
+                    return {"error": "Post-reset limits unconfirmed"}
             return {"status": "ok", "action": "reset_to_factory"}
         except Exception as e:
             return {"error": str(e)}

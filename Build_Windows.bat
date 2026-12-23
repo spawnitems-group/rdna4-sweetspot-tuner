@@ -1,109 +1,52 @@
 @echo off
-rem Builds the ADLX bridge + the rdna4_stress test engine (MSVC via Dev Prompt OR vswhere) and the single-file tuner exe (PyInstaller).
-rem Nothing is downloaded at run time: Vulkan headers are in third_party\vulkan, shaders are pre-compiled in rdna4_stress_spirv.h.
 setlocal
 cd /d "%~dp0"
-set "PY=C:\Program Files\Python\python.exe"
-if not exist "%PY%" set "PY=python"
-
-echo === 1/3 ADLX bridge ===
-where cl.exe >nul 2>&1
-if not errorlevel 1 goto compile_bridge
-
+rem Isolated, offline v4 build. A failed native build must never reuse stale executables.
+if not defined SST_PYTHON set "SST_PYTHON=python"
+where cl.exe >nul 2>nul
+if not errorlevel 1 goto ready
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-set "VSDIR="
-if exist "%VSWHERE%" for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
-if not defined VSDIR for %%d in ("%ProgramFiles(x86)%\Microsoft Visual Studio\18\BuildTools" "%ProgramFiles%\Microsoft Visual Studio\18\Community" "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools" "%ProgramFiles%\Microsoft Visual Studio\2022\Community") do if not defined VSDIR if exist "%%~d\VC\Auxiliary\Build\vcvars64.bat" set "VSDIR=%%~d"
-if not defined VSDIR (
-  echo MSVC not found - keeping the existing rdna4_adlx_bridge.exe and rdna4_stress.exe.
-  goto exe
-)
+if not exist "%VSWHERE%" goto no_compiler
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+if not defined VSDIR goto no_compiler
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
-
-:compile_bridge
-rem v3.5.32: version info + SpawnItems icon for the C++ tools (rc files written by make_version_info.py)
-"%PY%" make_version_info.py >nul
+if errorlevel 1 exit /b 1
+:ready
+set "OUT=build\native"
+if not exist "%OUT%" mkdir "%OUT%"
+if not exist "ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp" (
+  echo AMD ADLX SDK v2.0 missing. See MAINTENANCE.md.
+  exit /b 1
+)
+"%SST_PYTHON%" make_version_info.py "%OUT%" || exit /b 1
 for %%t in (rdna4_adlx_bridge rdna4_stress rdna4_aiprobe) do (
-  del /q %%t.res 2>nul
-  if exist %%t.rc rc.exe /nologo /fo %%t.res %%t.rc >nul 2>&1
+  rc.exe /nologo /fo "%OUT%\%%t.res" "%OUT%\%%t.rc" || exit /b 1
 )
-rem without rc.exe the tools are still built, just without icon / version info
-set "RES_BRIDGE=" & set "RES_STRESS=" & set "RES_AIPROBE="
-if exist rdna4_adlx_bridge.res set "RES_BRIDGE=rdna4_adlx_bridge.res"
-if exist rdna4_stress.res set "RES_STRESS=rdna4_stress.res"
-if exist rdna4_aiprobe.res set "RES_AIPROBE=rdna4_aiprobe.res"
-if not exist "ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp" goto stress
-if exist rdna4_adlx_bridge.exe copy /y rdna4_adlx_bridge.exe rdna4_adlx_bridge_old.exe >nul
-cl.exe /nologo /EHsc /O2 /I ".\ADLX" rdna4_adlx_bridge.cpp ".\ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp" ".\ADLX\SDK\Platform\Windows\WinAPIs.cpp" %RES_BRIDGE% /Fe:rdna4_adlx_bridge.exe
-if errorlevel 1 (
-  echo BRIDGE BUILD FAILED - restoring the previous bridge.
-  if exist rdna4_adlx_bridge_old.exe copy /y rdna4_adlx_bridge_old.exe rdna4_adlx_bridge.exe >nul
-) else (
-  echo Bridge built.
-)
-
-:stress
-echo === 2/3 rdna4_stress (Vulkan test engine) ===
-if exist rdna4_stress.exe copy /y rdna4_stress.exe rdna4_stress_old.exe >nul
-cl.exe /nologo /EHsc /O2 /std:c++17 /I ".\third_party\vulkan" rdna4_stress.cpp %RES_STRESS% /Fe:rdna4_stress.exe
-if errorlevel 1 (
-  echo STRESS ENGINE BUILD FAILED - restoring the previous rdna4_stress.exe.
-  if exist rdna4_stress_old.exe copy /y rdna4_stress_old.exe rdna4_stress.exe >nul
-) else (
-  echo rdna4_stress built.
-)
-goto aiprobe
-
-:aiprobe
-echo === 2b rdna4_aiprobe (precise AI test - loads AMD hipBLASLt from ai_pack at run time, no SDK needed) ===
-where cl.exe >nul 2>&1
-if errorlevel 1 goto exe
-if exist rdna4_aiprobe.exe copy /y rdna4_aiprobe.exe rdna4_aiprobe_old.exe >nul
-cl.exe /nologo /EHsc /O2 /MT /std:c++17 rdna4_aiprobe.cpp %RES_AIPROBE% /Fe:rdna4_aiprobe.exe
-if errorlevel 1 (
-  echo AI PROBE BUILD FAILED - restoring the previous rdna4_aiprobe.exe.
-  if exist rdna4_aiprobe_old.exe copy /y rdna4_aiprobe_old.exe rdna4_aiprobe.exe >nul
-) else (
-  echo rdna4_aiprobe built.
-)
-
-:exe
-echo === 3/3 Tuner exe ===
-rem v3.5.9 (Malwarebytes flagged v3.5.8 as "Malware.AI"): fewer antivirus-heuristic triggers
-rem  - PyInstaller is NOT upgraded on every build any more (a new bootloader = new unknown hash); installed once if missing
-rem  - one-folder build (exe + _internal) instead of a self-extracting one-file exe
-rem  - never UPX-packed, version information (company, product, version) inside the exe
-"%PY%" -m pip show pyinstaller >nul 2>&1 || "%PY%" -m pip install --quiet "pyinstaller>=6.10,<7"
-"%PY%" -m pip show pyinstaller | findstr /b "Version:"
-"%PY%" make_version_info.py
-"%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt --icon assets\spawnitems.ico --add-data "assets;assets" --hidden-import ai_python_finder --hidden-import ai_pack --exclude-module PIL --exclude-module numpy --exclude-module setuptools --exclude-module pkg_resources --name RX9070XT_SweetSpot_Tuner app_ui.py
-if errorlevel 1 (
-  echo EXE BUILD FAILED.
-  goto done
-)
-if exist _internal rmdir /s /q _internal
-robocopy dist\RX9070XT_SweetSpot_Tuner\_internal _internal /E /NFL /NDL /NJH /NJS /NP >nul
-copy /y dist\RX9070XT_SweetSpot_Tuner\RX9070XT_SweetSpot_Tuner.exe . >nul
-echo Built RX9070XT_SweetSpot_Tuner.exe + _internal\
-rmdir /s /q build 2>nul
-rmdir /s /q dist 2>nul
-del /q *.spec *.obj *.res *.rc rdna4_adlx_bridge_old.exe rdna4_stress_old.exe rdna4_aiprobe_old.exe version_info.txt 2>nul
-
-rem Optional code signing: create sign_config.bat (not in git) that sets SIGN_CMD, e.g. for a Certum certificate.
-rem The certificate names the person ("Open Source Developer, <name>"); /d adds "RDNA 4 Sweet-Spot Tuner (SpawnItems)"
-rem as the program name in the Windows admin prompt and /du the project URL.
-rem   set "SIGN_CMD=signtool sign /fd sha256 /tr http://time.certum.pl /td sha256 /sha1 THUMBPRINT_OF_YOUR_CERTIFICATE"
+set "RES_BRIDGE=%OUT%\rdna4_adlx_bridge.res"
+set "RES_STRESS=%OUT%\rdna4_stress.res"
+set "RES_AIPROBE=%OUT%\rdna4_aiprobe.res"
+set "FLAGS=/nologo /EHsc /O2 /MT /std:c++17 /utf-8 /Fo%OUT%/"
+cl.exe %FLAGS% /I ADLX rdna4_adlx_bridge.cpp ADLX\SDK\ADLXHelper\Windows\Cpp\ADLXHelper.cpp ADLX\SDK\Platform\Windows\WinAPIs.cpp %RES_BRIDGE% /Fe:%OUT%\rdna4_adlx_bridge.exe || exit /b 1
+cl.exe %FLAGS% /I third_party\vulkan rdna4_stress.cpp %RES_STRESS% /Fe:%OUT%\rdna4_stress.exe || exit /b 1
+cl.exe %FLAGS% rdna4_aiprobe.cpp %RES_AIPROBE% /Fe:%OUT%\rdna4_aiprobe.exe || exit /b 1
+"%SST_PYTHON%" -m PyInstaller --noconfirm --onedir --noupx --console --hide-console hide-early --version-file "%OUT%\version_info.txt" --icon assets\spawnitems.ico --add-data "assets;assets" --exclude-module PIL --exclude-module numpy --exclude-module setuptools  --name SweetSpot sweetspot.py || exit /b 1
+for %%t in (rdna4_adlx_bridge rdna4_stress rdna4_aiprobe) do copy /y "%OUT%\%%t.exe" "dist\SweetSpot\" >nul || exit /b 1
+if not exist "dist\SweetSpot\backends\linux" mkdir "dist\SweetSpot\backends\linux" || exit /b 1
+copy /y "backends\linux\README.md" "dist\SweetSpot\backends\linux\" >nul || exit /b 1
+if not exist "dist\SweetSpot\docs\brand" mkdir "dist\SweetSpot\docs\brand" || exit /b 1
+for %%f in (banner.png social.png icon.svg icon-512.png) do copy /y "docs\brand\%%f" "dist\SweetSpot\docs\brand\" >nul || exit /b 1
+copy /y "BRAND.md" "dist\SweetSpot\" >nul || exit /b 1
+for %%f in (README.md LICENSE ARCHITECTURE.md MAINTENANCE.md CHANGELOG.md CREATE_DESKTOP_SHORTCUT.bat Simulation.bat ai_stress.py) do if exist "%%f" copy /y "%%f" "dist\SweetSpot\" >nul
+if not exist "dist\SweetSpot\docs" mkdir "dist\SweetSpot\docs"
+for %%f in (QUICKSTART.md QUICKSTART_DE.md FAQ.md VALIDATION.md SIMULATIONS.md simulation-42.txt simulation-43.txt fleet-43.txt sweetspot-history.png sweetspot-dark.png sweetspot-light.png sweetspot-fan.png sweetspot-result.png) do if exist "docs\%%f" copy /y "docs\%%f" "dist\SweetSpot\docs\" >nul
 if exist sign_config.bat call sign_config.bat
 if defined SIGN_CMD (
-  echo === Signing ===
-  for %%f in (RX9070XT_SweetSpot_Tuner.exe rdna4_adlx_bridge.exe rdna4_stress.exe rdna4_aiprobe.exe) do (
-    %SIGN_CMD% /d "RDNA 4 Sweet-Spot Tuner (SpawnItems)" /du "https://gitlab.com/spawnitems-group/sweetspot-tuner" "%%f"
-    if errorlevel 1 echo SIGNING FAILED: %%f
-  )
-) else (
-  echo Not signed ^(no sign_config.bat^).
+  for %%t in (dist\SweetSpot\*.exe) do %SIGN_CMD% /d "SweetSpot Tuner" "%%t" || exit /b 1
 )
-
-:done
-echo.
-pause
+rem Written last. Start_Tuner.bat compares it with the source version.
+for /f "tokens=2 delims== " %%v in ('findstr /b "VERSION" "engine\__init__.py"') do >"dist\SweetSpot\VERSION.txt" echo %%~v
+echo Built dist\SweetSpot\SweetSpot.exe
+exit /b 0
+:no_compiler
+echo MSVC x64 and Windows SDK required.
+exit /b 1

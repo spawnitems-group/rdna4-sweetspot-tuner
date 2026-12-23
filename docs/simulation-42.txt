@@ -1,0 +1,501 @@
+{
+  "count": 32768,
+  "expert_sweeps": [
+    {
+      "seed": 31642,
+      "totals": {
+        "aborted": 9,
+        "improve": 655,
+        "keep": 600,
+        "uncertain": 423,
+        "unstable": 53
+      },
+      "variants": 1740
+    },
+    {
+      "seed": 54817,
+      "totals": {
+        "aborted": 6,
+        "improve": 644,
+        "keep": 584,
+        "uncertain": 444,
+        "unstable": 62
+      },
+      "variants": 1740
+    },
+    {
+      "seed": 81426,
+      "totals": {
+        "aborted": 8,
+        "improve": 638,
+        "keep": 605,
+        "uncertain": 442,
+        "unstable": 43
+      },
+      "variants": 1736
+    },
+    {
+      "seed": 63163,
+      "totals": {
+        "aborted": 8,
+        "improve": 639,
+        "keep": 567,
+        "uncertain": 481,
+        "unstable": 43
+      },
+      "variants": 1738
+    },
+    {
+      "seed": 57291,
+      "totals": {
+        "aborted": 7,
+        "improve": 615,
+        "keep": 609,
+        "uncertain": 469,
+        "unstable": 32
+      },
+      "variants": 1732
+    },
+    {
+      "seed": 12435,
+      "totals": {
+        "aborted": 7,
+        "improve": 637,
+        "keep": 607,
+        "uncertain": 462,
+        "unstable": 29
+      },
+      "variants": 1742
+    }
+  ],
+  "mode": "offline simulation",
+  "results": [
+    {
+      "by_generation": {
+        "2": {
+          "improve": 3857,
+          "keep": 319,
+          "uncertain": 1242,
+          "unstable": 44
+        },
+        "3": {
+          "improve": 3851,
+          "keep": 234,
+          "uncertain": 1324,
+          "unstable": 52
+        },
+        "4": {
+          "improve": 3930,
+          "keep": 178,
+          "uncertain": 1313,
+          "unstable": 40
+        }
+      },
+      "by_goal": {
+        "balanced": {
+          "improve": 3302,
+          "keep": 440,
+          "uncertain": 1677,
+          "unstable": 44
+        },
+        "performance": {
+          "improve": 4600,
+          "keep": 44,
+          "uncertain": 766,
+          "unstable": 50
+        },
+        "quiet": {
+          "improve": 3736,
+          "keep": 247,
+          "uncertain": 1436,
+          "unstable": 42
+        }
+      },
+      "by_kind": {
+        "cliff": {
+          "improve": 1236,
+          "uncertain": 25
+        },
+        "coupled": {
+          "improve": 1186,
+          "keep": 2,
+          "uncertain": 72
+        },
+        "limited": {
+          "improve": 1011,
+          "keep": 20,
+          "uncertain": 229
+        },
+        "no_watts": {
+          "improve": 415,
+          "uncertain": 845
+        },
+        "noisy": {
+          "improve": 152,
+          "keep": 10,
+          "uncertain": 962,
+          "unstable": 136
+        },
+        "outliers": {
+          "improve": 1198,
+          "keep": 33,
+          "uncertain": 29
+        },
+        "pre_tuned": {
+          "improve": 553,
+          "keep": 444,
+          "uncertain": 263
+        },
+        "soak": {
+          "improve": 1193,
+          "uncertain": 68
+        },
+        "stretch": {
+          "improve": 50,
+          "keep": 189,
+          "uncertain": 1022
+        },
+        "strong": {
+          "improve": 1246,
+          "uncertain": 14
+        },
+        "typical": {
+          "improve": 1232,
+          "uncertain": 29
+        },
+        "unknown_default": {
+          "improve": 1231,
+          "uncertain": 29
+        },
+        "weak": {
+          "improve": 935,
+          "keep": 33,
+          "uncertain": 292
+        }
+      },
+      "by_safety": {
+        "aggressive": {
+          "improve": 3927,
+          "keep": 152,
+          "uncertain": 1351,
+          "unstable": 28
+        },
+        "stable": {
+          "improve": 3797,
+          "keep": 383,
+          "uncertain": 1214,
+          "unstable": 69
+        },
+        "standard": {
+          "improve": 3914,
+          "keep": 196,
+          "uncertain": 1314,
+          "unstable": 39
+        }
+      },
+      "cards_with_events": {
+        "bandwidth_loss": 8010,
+        "mismatch": 12603,
+        "outlier": 1260,
+        "stretch": 1261
+      },
+      "count": 16384,
+      "diagnostics": {},
+      "digest": "c733be2ca5c3e98981e0eaab2191f1fe81b1c0eda7d68adc982378542e8db51c",
+      "examples": {
+        "improve": [
+          0,
+          2,
+          3,
+          4
+        ],
+        "keep": [
+          40,
+          43,
+          46,
+          66
+        ],
+        "uncertain": [
+          1,
+          11,
+          14,
+          21
+        ],
+        "unstable": [
+          50,
+          284,
+          635,
+          843
+        ]
+      },
+      "minimum_among_recommendations": {
+        "floor_margin_pp": {
+          "index": 8604,
+          "value": 0.26566
+        },
+        "score_pct": {
+          "index": 13849,
+          "value": 0.8115
+        }
+      },
+      "schema": "sweetspot/fleet/1",
+      "seed": 481516,
+      "start": 0,
+      "totals": {
+        "improve": 11638,
+        "keep": 731,
+        "outliers": 7122,
+        "probes": 747008,
+        "retries": 6821,
+        "seconds": 14709046,
+        "stretch": 1261,
+        "uncertain": 3879,
+        "unstable": 136,
+        "writes": 349515
+      },
+      "transactions": {
+        "cancel_under_load": "ok",
+        "drift": "ok",
+        "driver_change_and_crash": "ok",
+        "ecc_corrected": "ok",
+        "ecc_missing": "ok",
+        "ecc_uncorrected": "ok",
+        "hang": "ok",
+        "history_replay": "ok",
+        "hot": "ok",
+        "hotspot_missing": "ok",
+        "memory_hot": "ok",
+        "memory_missing": "ok",
+        "reset": "ok",
+        "restore": "ok",
+        "restore_drift": "ok",
+        "restore_reset": "ok",
+        "uncertain_adoption": "ok",
+        "worker_disconnect": "ok",
+        "write": "ok"
+      },
+      "violations": {}
+    },
+    {
+      "by_generation": {
+        "2": {
+          "improve": 3850,
+          "keep": 312,
+          "uncertain": 1257,
+          "unstable": 43
+        },
+        "3": {
+          "improve": 3895,
+          "keep": 258,
+          "uncertain": 1262,
+          "unstable": 46
+        },
+        "4": {
+          "improve": 3911,
+          "keep": 185,
+          "uncertain": 1323,
+          "unstable": 42
+        }
+      },
+      "by_goal": {
+        "balanced": {
+          "improve": 3328,
+          "keep": 444,
+          "uncertain": 1649,
+          "unstable": 42
+        },
+        "performance": {
+          "improve": 4615,
+          "keep": 38,
+          "uncertain": 754,
+          "unstable": 53
+        },
+        "quiet": {
+          "improve": 3713,
+          "keep": 273,
+          "uncertain": 1439,
+          "unstable": 36
+        }
+      },
+      "by_kind": {
+        "cliff": {
+          "improve": 1237,
+          "uncertain": 24
+        },
+        "coupled": {
+          "improve": 1186,
+          "uncertain": 74
+        },
+        "limited": {
+          "improve": 1034,
+          "keep": 21,
+          "uncertain": 205
+        },
+        "no_watts": {
+          "improve": 415,
+          "uncertain": 845
+        },
+        "noisy": {
+          "improve": 187,
+          "keep": 16,
+          "uncertain": 927,
+          "unstable": 130
+        },
+        "outliers": {
+          "improve": 1189,
+          "keep": 35,
+          "uncertain": 36
+        },
+        "pre_tuned": {
+          "improve": 553,
+          "keep": 457,
+          "uncertain": 250
+        },
+        "soak": {
+          "improve": 1184,
+          "uncertain": 76,
+          "unstable": 1
+        },
+        "stretch": {
+          "improve": 54,
+          "keep": 189,
+          "uncertain": 1018
+        },
+        "strong": {
+          "improve": 1256,
+          "uncertain": 4
+        },
+        "typical": {
+          "improve": 1242,
+          "keep": 1,
+          "uncertain": 18
+        },
+        "unknown_default": {
+          "improve": 1228,
+          "uncertain": 32
+        },
+        "weak": {
+          "improve": 891,
+          "keep": 36,
+          "uncertain": 333
+        }
+      },
+      "by_safety": {
+        "aggressive": {
+          "improve": 3929,
+          "keep": 161,
+          "uncertain": 1335,
+          "unstable": 33
+        },
+        "stable": {
+          "improve": 3807,
+          "keep": 365,
+          "uncertain": 1233,
+          "unstable": 58
+        },
+        "standard": {
+          "improve": 3920,
+          "keep": 229,
+          "uncertain": 1274,
+          "unstable": 40
+        }
+      },
+      "cards_with_events": {
+        "bandwidth_loss": 8007,
+        "mismatch": 12572,
+        "outlier": 1260,
+        "stretch": 1261
+      },
+      "count": 16384,
+      "diagnostics": {},
+      "digest": "ae1199bbc4ee206a1aec690025e853fac3dd8daab2b347aacdbff5159faae171",
+      "examples": {
+        "improve": [
+          0,
+          2,
+          3,
+          4
+        ],
+        "keep": [
+          27,
+          40,
+          46,
+          69
+        ],
+        "uncertain": [
+          1,
+          9,
+          14,
+          18
+        ],
+        "unstable": [
+          11,
+          115,
+          128,
+          154
+        ]
+      },
+      "minimum_among_recommendations": {
+        "floor_margin_pp": {
+          "index": 10280,
+          "value": 0.34619
+        },
+        "score_pct": {
+          "index": 14163,
+          "value": 0.7581
+        }
+      },
+      "schema": "sweetspot/fleet/1",
+      "seed": 193117,
+      "start": 0,
+      "totals": {
+        "improve": 11656,
+        "keep": 755,
+        "outliers": 7129,
+        "probes": 747860,
+        "retries": 6948,
+        "seconds": 14743049,
+        "stretch": 1261,
+        "uncertain": 3842,
+        "unstable": 131,
+        "writes": 349751
+      },
+      "transactions": {
+        "cancel_under_load": "ok",
+        "drift": "ok",
+        "driver_change_and_crash": "ok",
+        "ecc_corrected": "ok",
+        "ecc_missing": "ok",
+        "ecc_uncorrected": "ok",
+        "hang": "ok",
+        "history_replay": "ok",
+        "hot": "ok",
+        "hotspot_missing": "ok",
+        "memory_hot": "ok",
+        "memory_missing": "ok",
+        "reset": "ok",
+        "restore": "ok",
+        "restore_drift": "ok",
+        "restore_reset": "ok",
+        "uncertain_adoption": "ok",
+        "worker_disconnect": "ok",
+        "write": "ok"
+      },
+      "violations": {}
+    }
+  ],
+  "totals": {
+    "improve": 23294,
+    "keep": 1486,
+    "outliers": 14251,
+    "probes": 1494868,
+    "retries": 13769,
+    "seconds": 29452095,
+    "stretch": 2522,
+    "uncertain": 7721,
+    "unstable": 267,
+    "writes": 699266
+  },
+  "version": "4.2.0",
+  "windows_linux_replay_match": 481516
+}

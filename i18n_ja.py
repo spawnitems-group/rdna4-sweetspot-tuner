@@ -1,5 +1,10 @@
 """UI translation (ja) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
 T = {
+    'Partial check only. A complete check needs at least 5 minutes.': '部分テストです。完全なテストには最低 5 分必要です。',
+    '{n} min plus warmup and cold tests. All seven stages are required.': '{n} 分に加え、予熱と冷間テストを実施します。全 7 段階が必須です。',
+    'Previous settings restored and verified.': '以前の設定を復元し、確認しました。',
+    'Active for this session. Automatic startup is off.': 'このセッションのみ有効です。自動起動は無効です。',
+    'Apply the tested settings for this session?': 'テスト済みの設定をこのセッションに適用しますか？',
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS：最高速度。電力制限を上げ、「最大」のときだけ最大クロックも上げます（+100 / +200 / +300 MHz）。消費電力と温度は上がります。ベンチマークや対戦ゲーム向け。',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': 'バランス（推奨）：電力制限 × クロックを測定し、ワットあたりの速度が最も良い点（エネルギー・遅延の最適点）を選びます。可能な速度より最大 3 % 遅いだけです。',
     "Quiet & cool: least energy per frame. Lowers power limit and max clock – often a third less power and a much quieter fan, at most 10 % slower. The author's daily profile.": '静音・低温：1 フレームあたりの消費エネルギーが最小。電力制限と最大クロックを下げます – 消費電力は多くの場合 3 分の 1 減り、ファンもずっと静かに。最大 10 % 遅くなります。作者の普段使いの設定です。',

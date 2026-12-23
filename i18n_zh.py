@@ -1,5 +1,10 @@
 """UI translation (zh) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
 T = {
+    'Partial check only. A complete check needs at least 5 minutes.': '仅部分测试。完整测试至少需要 5 分钟。',
+    '{n} min plus warmup and cold tests. All seven stages are required.': '{n} 分钟，另加预热和冷机测试。必须完成全部七个阶段。',
+    'Previous settings restored and verified.': '已恢复并验证之前的设置。',
+    'Active for this session. Automatic startup is off.': '仅本次会话生效。已关闭自动启动。',
+    'Apply the tested settings for this session?': '在本次会话中应用已测试的设置？',
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS：最高速度。提高功耗上限，并且仅在“最大”档时提高最高频率（+100 / +200 / +300 MHz）。耗电更多、温度更高。适合跑分和竞技游戏。',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': '均衡（推荐）：测量功耗上限 × 频率的组合，选出每瓦性能最佳的点（能耗-延迟最优），最多比可达速度慢 3 %。',
     "Quiet & cool: least energy per frame. Lowers power limit and max clock – often a third less power and a much quieter fan, at most 10 % slower. The author's daily profile.": '安静凉爽：每帧能耗最低。降低功耗上限和最高频率——功耗常常少三分之一，风扇安静得多，最多慢 10 %。作者的日常配置。',

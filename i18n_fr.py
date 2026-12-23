@@ -1,5 +1,10 @@
 """UI translation (fr) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
 T = {
+    'Partial check only. A complete check needs at least 5 minutes.': 'Test partiel. Un test complet demande au moins 5 minutes.',
+    '{n} min plus warmup and cold tests. All seven stages are required.': '{n} min plus préchauffage et tests à froid. Les sept étapes sont requises.',
+    'Previous settings restored and verified.': 'Réglages antérieurs rétablis et vérifiés.',
+    'Active for this session. Automatic startup is off.': 'Actif pour cette session. Démarrage automatique désactivé.',
+    'Apply the tested settings for this session?': 'Appliquer les réglages testés pour cette session ?',
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS : vitesse maximale. Relève la limite de puissance et – seulement avec « Maximum » – la fréquence max (+100 / +200 / +300 MHz). Consomme plus et chauffe davantage. Idéal pour les benchmarks et les jeux compétitifs.',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': 'Équilibré (recommandé) : mesure limite de puissance × fréquence et choisit la meilleure vitesse par watt (optimum énergie-délai), au plus 3 % plus lent que possible.',
     "Quiet & cool: least energy per frame. Lowers power limit and max clock – often a third less power and a much quieter fan, at most 10 % slower. The author's daily profile.": 'Silencieux et frais : le moins d’énergie par image. Abaisse la limite de puissance et la fréquence max – souvent un tiers de consommation en moins et un ventilateur bien plus silencieux, au plus 10 % plus lent. Le profil quotidien de l’auteur.',

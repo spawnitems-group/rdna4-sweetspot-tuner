@@ -184,15 +184,21 @@ class TestWrites(unittest.TestCase):
             with mock.patch.object(lb, "get_od_ranges", side_effect=took):
                 self.assertEqual(b.set_vram(1325), {"status": "ok"})
 
-    def test_power_limit_percent_and_clamps(self):
+    def test_power_limit_rejects_out_of_range_without_changing_cap(self):
         with FakeSysfs() as fs, _as_root():
             b = lb.RDNA4LinuxSysfsBridge()
             self.assertEqual(b.set_power_limit(-10)["power_cap_w"], 273)
             self.assertEqual(fs.read("power1_cap"), "273600000")
-            b.set_power_limit(+50)
-            self.assertEqual(fs.read("power1_cap"), "334000000")   # clamped to power1_cap_max
-            b.set_power_limit(-50)
-            self.assertEqual(fs.read("power1_cap"), "220000000")   # clamped to power1_cap_min
+            for pct in (+50, -50):
+                self.assertIn("error", b.set_power_limit(pct))
+                self.assertEqual(fs.read("power1_cap"), "273600000")
+            self.assertTrue(b.power_matches(-10))
+
+    def test_snapshot_on_rdna4(self):
+        with FakeSysfs() as fs:
+            b = lb.RDNA4LinuxSysfsBridge()
+            self.assertEqual(b.snapshot_tuning(), ("0000:03:00.0", 3, 0, 1259, 0, 304000000))
+            self.assertEqual(fs.read("power1_cap"), "304000000")
 
     def test_fan_boost_restores_the_users_mode(self):
         with FakeSysfs() as fs, _as_root():

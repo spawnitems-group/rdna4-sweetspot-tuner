@@ -1,0 +1,14 @@
+[Unit]
+Description=SweetSpot amdgpu control socket
+
+[Socket]
+ListenStream=/run/sweetspot-amdgpu.sock
+Accept=yes
+SocketMode=0666
+SocketUser=root
+SocketGroup=root
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

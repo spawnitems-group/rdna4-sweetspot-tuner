@@ -25,9 +25,16 @@ def build_report(result, tests=None, gpu="", driver="", app_version="", when=Non
              f"GPU       : {gpu or '?'}" + (f" | AMD driver {driver}" if driver else ""),
              f"Checked   : {MODE.get(r.get('mode'), r.get('mode') or '?')} | voltage {int(r.get('uv') or 0):+d} mV | memory "
              f"{str(r['vram']) + ' MHz' if r.get('vram') else 'factory'} | power limit {int(r.get('power') or 0):+d} %",
-             f"Duration  : {r.get('minutes', '?')} min, {r.get('rounds', 0)} rounds of every load pattern"
+             f"Budget    : {r.get('minutes', '?')} min, {r.get('rounds', 0)} rounds of every load pattern"
              + (f", hotspot up to {r['hot_max']} °C" if r.get("hot_max") else ""),
              ""]
+    if "coverage" in r:
+        lines.extend([f"Required stages completed: {r['coverage']}/7. Optional AI: {r.get('ai', 'not run')}",
+                      f"Clock cap requested: {r.get('cap')}. Settings above are targets, not sensor readings.",
+                      f"Commands acknowledged: {r.get('writes', 'unknown')}",
+                      "Readback (start/end): " + " / ".join(r.get("readbacks") or ["unavailable"]), ""])
+    if "restore" in r:
+        lines.extend([f"Profile restoration: {r['restore']}", ""])
     if tests:
         w = max(len(n) for n in tests)
         lines.append(f"{'Test':<{w}}  {'runs':>4}  {'clean':>5}  {'errors':>6}  {'hotspot':>7}  {'clock':>9}  {'power':>6}  memory")
@@ -38,11 +45,14 @@ def build_report(result, tests=None, gpu="", driver="", app_version="", when=Non
                          f"{(str(t.get('hot_max')) + ' °C') if t.get('hot_max') else '-':>7}  "
                          f"{(str(t.get('clk_max')) + ' MHz') if t.get('clk_max') else '-':>9}  "
                          f"{(str(t.get('pwr_max')) + ' W') if t.get('pwr_max') else '-':>6}  {mem}")
+            if "min_seconds" in t:
+                lines.append(f"  {t['seconds']:.1f} s total | minimum {t['min_seconds']} s per full stage | "
+                             f"{t['checks']} checks | last result {t['last']}")
         bad = [(n, t) for n, t in tests.items() if t.get("errors") or t.get("passed", 0) < t.get("runs", 0)]
         for n, t in bad:
             lines.append(f"  -> {n}: {t.get('last', '')}")
         lines.append("")
-    lines.append({True: "Every test ran without a single wrong result.",
+    lines.append({True: "All required stages completed without a wrong result.",
                   False: "Wrong results mean the card computed something incorrectly - games or AI apps can crash or show errors "
                          "with these values.",
                   None: "The check did not finish, so it says nothing about stability yet."}[ok])

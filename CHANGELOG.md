@@ -1,3 +1,184 @@
+## v4.3.7 · 23.12.2026
+
+Erste veröffentlichte Version der Reihe 4. Sie enthält alle Änderungen der lokalen Prüfkandidaten 4.0 bis 4.3.6.
+
+- **Herunterfahren bei aktivem Profil.** Windows beendet beim Abmelden, Neustarten und Herunterfahren alle Prozesse kurz nacheinander. SweetSpot konnte die Ausgangswerte dann nicht mehr sicher zurückschreiben, und der nächste Autostart wäre mit einer offenen Sicherung stehen geblieben. Jetzt zählt das als normales Ende. Beim nächsten Start setzt SweetSpot zuerst die Ausgangswerte und prüft das Profil erneut. Nach einem Absturz oder Stromausfall bleibt der Start gesperrt.
+- **Keine falschen Schlüsse beim Beenden.** Ein laufender Test wird abgebrochen, seine Werte gelten nicht als instabil. Bricht ein anderes Programm das Herunterfahren ab, läuft die Überwachung weiter.
+- **Echte Hardware.** Nach einem echten Neustart bestand das übernommene Profil auf einer RX 9070 XT alle vier Lasttests.
+
+### English summary
+
+First public release of the v4 series. Shutting down Windows with an active profile now counts as a normal end. The next start restores the original settings and checks the profile again. A crash or power loss still locks startup. A running test is cancelled without marking its values as unstable.
+
+## v4.3.6 · Lokaler Prüfkandidat · 23.12.2026
+
+Anlass war der erste echte Neustart mit dem neuen Autostart. SweetSpot öffnete sich, brach die Vorprüfung aber nach 0,6 s ab.
+
+- **Alte Absturzberichte.** Windows trägt offene Fehlerberichte nach jedem Hochfahren erneut ins Protokoll ein, mit neuer Uhrzeit. SweetSpot hielt sie für einen frischen GPU-Timeout. Jetzt zählt jeder Bericht nur einmal. Neue Timeouts stoppen einen Test weiterhin. Auch eine laufende Suche konnte von diesem Fehlalarm betroffen sein.
+- **Ruhe nach der Anmeldung.** Die Startprüfung wartet, bis die übrigen Programme gestartet sind und die Grafikkarte 20 s ruhig war, höchstens drei Minuten. Vorher hätte ein später startendes Programm die Prüfung beendet.
+- **Freigabe bleibt.** Scheitert die Vorprüfung, bevor ein Wert geschrieben wurde, bleibt der Autostart aktiv und versucht es bei der nächsten Anmeldung erneut. Ein fehlgeschlagener Test pausiert ihn weiterhin.
+
+### English summary
+
+Windows logs pending crash reports again after every boot. SweetSpot took them for a new GPU timeout and stopped its start check. Every report now counts once. After sign-in SweetSpot waits until other programs have started and the GPU has been quiet for 20 seconds. A failed precondition no longer disables startup.
+
+## v4.3.5 · Lokaler Prüfkandidat · 23.12.2026
+
+Der erste vollständige Lauf auf einer echten RX 9070 XT gelang am 23.12. mit 4.3.4. Suche in 27 Minuten, beide KI-Tests und die Schlussprüfung ohne Fehler, 316 auf 253 W bei 2,8 % weniger Rechenleistung.
+
+- **Autostart ersetzt den Vorgänger.** Bisher blockierte die v3-Aufgabe den neuen Autostart mit einer Fehlermeldung. Jetzt schaltet **Autostart aktivieren** sie ab. Windows fragt dafür einmal nach Administratorrechten, Linux über Polkit. Vorher prüft SweetSpot alle anderen Bedingungen. Bei einer abgelehnten Abfrage bleibt der bisherige Autostart unverändert.
+- **Abgeschaltete Aufgaben stören nicht mehr.** Eine deaktivierte v3-Aufgabe zählt nicht als Konflikt.
+- **Projektordner.** Das Referenzarchiv für die Simulation liegt unter `tools/baselines`. `dist` enthält nur noch den aktuellen Build.
+
+### English summary
+
+Enabling startup now replaces the v3 logon task. Windows asks once for administrator rights, Linux through Polkit. All other conditions are checked first, and nothing changes if the prompt is declined. A disabled v3 task no longer blocks startup. The first complete run on a real RX 9070 XT succeeded with 4.3.4.
+
+## v4.3.4 · Lokaler Prüfkandidat · 23.12.2026
+
+- **Hitze beendet die Suche nicht mehr.** Die Suche vom 23.12. um 09:39 Uhr brach bei den Werkseinstellungen mit 94 bis 95 °C am Hotspot ab. Ursache war 4.3.3 selbst: Während des neuen PyTorch-Tests fiel der Lüfter auf 630 U/min, danach liefen mehrere Messungen mit 317 W direkt hintereinander, und zwischen den Wiederholungen lagen nur zwei Sekunden Pause. Jetzt laufen KI- und Speichertests zuerst, Grafiklast bringt die Lüfter vor der Messung auf Drehzahl, und jede Messreihe beginnt mit einer kurzen Abkühlpause.
+- **Ausweichen statt abbrechen.** Wird die Karte trotzdem zu heiß, kühlt sie richtig ab und die Messung wird nach einem Lüfter-Hochlauf wiederholt. Reicht das nicht, läuft die Suche mit einem um 5 Punkte niedrigeren Power-Limit weiter. Das gilt für alle Abschnitte. Sind die bisherigen Werte selbst zu heiß, vergleicht SweetSpot mit den Werkseinstellungen. Die Prüfdetails nennen einen zu heißen Werkswert.
+- **Temperaturgrenzen unverändert.** Ab 94 °C über drei Sekunden pausiert der Test, ab 100 °C endet die Last sofort und wird mit denselben Werten nicht wiederholt. Beim dritten Mal endet die Suche.
+- **KI-Test sichtbar.** Die Startseite zeigt vor jeder Suche, ob der KI-Test bereit ist, getrennt nach Matrixtest und PyTorch. Fehlt das Testpaket oder ist es beschädigt, steht dort ein Knopf zum Laden (rund 90 MB direkt von AMD). Ohne diesen Klick greift SweetSpot nicht auf das Internet zu. Während der Schlussprüfung nennt die Anzeige den laufenden KI-Teil, beim Ergebnis steht, welche Teile bestanden sind.
+- **Leise und effizient.** Der Lüfter folgt der Temperatur mit Minuten Verzögerung. Ist der Hotspot mindestens 2 °C kühler, verwirft eine höhere Lüfterdrehzahl das Ergebnis nicht mehr.
+- **Restzeit.** Die Zeitschätzung vor dem Start berücksichtigt die KI-Tests.
+- **Protokoll.** Liegen die alten Werte zu nah an der Fehlergrenze, bleibt der eigentliche Grund für „keine Empfehlung“ im Verlauf erhalten.
+
+### English summary
+
+Heat no longer ends the search. The factory-settings measurement of 4.3.3 started with slow fans right after the new PyTorch test and overheated. AI and memory tests now run first, graphics load speeds up the fans, and every series of measurements starts after a short pause. If the card still gets too hot, the search continues with a power limit 5 points lower. The limits of 94 °C and 100 °C are unchanged.
+
+The start page shows whether the AI test is ready and offers a download button if the test pack is missing or damaged. The result names the AI tests that passed. A faster fan no longer rejects a quiet profile if the hotspot is at least 2 °C cooler. The time estimate includes the AI tests.
+
+## v4.3.3 · Lokaler Prüfkandidat · 23.12.2026
+
+Anlass war der erste echte Lauf von 4.3.2. Die Suche kam nach 18 Minuten erstmals bis zur Wärmeprüfung vor dem Schlusstest und brach dort ab.
+
+- **Kombinationstest.** Der 75-Sekunden-Lauf endete nach 19 von 25 Teiltests. Zwei verlangte Teile (Grafikspitzen und wechselnde Last) kamen nie an die Reihe, deshalb verwarf SweetSpot den fehlerfreien Lauf. Das Prüfprogramm (`rdna4_stress` 1.8.7) teilt die Zeit jetzt so ein, dass jeder Teiltest mindestens einmal läuft. Der Fehler steckt seit 4.x im Ablauf.
+- **Brauchbares Ergebnis.** Die Nachrechnung mit den Messwerten der drei echten Läufe zeigte ein zweites Problem. Auch ohne Abbruch hätte die Suche fast nie eine Empfehlung abgegeben. Der erste Rechentest nach einer anderen Last ist rund 1 % langsamer und galt als Schwankung. Er wird jetzt als Aufwärmlauf verworfen. Kleine Schwankungen verhindern keine Empfehlung mehr, wenn der Vorteil mindestens 5 % und das Vierfache der Schwankung beträgt. Das Ergebnis hält außerdem mehr Abstand zur Leistungsgrenze.
+- **Bisherige Werte.** Liegen die alten Einstellungen zu nah an der gefundenen Fehlergrenze, dienen sie nicht mehr als Maßstab. Verglichen wird dann mit den Werkseinstellungen, und SweetSpot rät nie dazu, solche Werte zu behalten.
+- **KI-Test.** Der zweite Teil aus v3 fehlte seit 4.0 und ist wieder da. Zusätzlich zu den Matrixkernen von AMD (hipBLASLt, FP16, FP8 und INT8) rechnet PyTorch mit rund 11 GB belegtem Grafikspeicher, Lastsprüngen und Transfers. Beide Teile laufen einmal mit Werkseinstellungen und je 60 s mit dem Endergebnis, jedes Resultat wird bitgenau verglichen. An der Spannungskante dauert der Matrixtest 25 statt 12 s. PyTorch läuft nur mit der in v3 gewählten Umgebung (`ai_python.txt`). Fehlt sie, geht die Suche ohne diesen Teil weiter. Die Prüfdetails nennen jeden gelaufenen Teil.
+- **Reserve.** Begrenzen die Matrix- oder KI-Tests die Spannung, bleiben 8 mV mehr Abstand.
+- **Hitze.** Werden beim Vergleich nur die bisherigen Einstellungen zu heiß, bricht die Suche nicht mehr ab.
+- **Protokoll.** Bricht ein Test ab, stehen sein Name, die Fehlerart und die gelaufenen Teile im Verlauf. Ein unvollständiger Prüflauf ist als Problem des Prüfprogramms gekennzeichnet und nicht als Fehler der Einstellungen.
+- **Start aus dem Quellordner.** `Start_Tuner.bat` vergleicht die gebaute Version mit dem Quellstand und baut bei Abweichung zuerst neu. Schlägt der Build fehl, startet keine alte Version.
+
+### English summary
+
+The 75 second mixed test ended after 19 of 25 parts and was then rejected because two required parts had never run. Every part now runs at least once. The first speed run after another load is discarded, small scatter no longer blocks a clear gain, and old settings too close to the error edge are compared with factory settings instead. The PyTorch part of the AI test from v3 is back. If a test ends the search, the history names the test, the kind of error and the parts that ran. `Start_Tuner.bat` rebuilds first if the build is older than the source.
+
+## v4.3.2 · Lokaler Prüfkandidat · 22.12.2026
+
+Anlass war der erste echte Lauf von 4.3.1. Die Suche brach nach zwölf Minuten ab, weil der Hotspot im Rechentest ohne abgesenktes Power-Limit 97 °C erreichte. Die langen leichten Matrixtests hatten den Lüfter vorher auf rund 1.100 U/min fallen lassen.
+
+- **Hitze.** Ein zu heißer Test beendet nicht mehr die ganze Suche. Die Karte kühlt ab, der Test läuft bis zu zweimal erneut. Zu heiße Kandidaten werden ausgelassen.
+- **Schlussprüfung.** Wird das Ergebnis dort zu heiß, senkt SweetSpot das Power-Limit und prüft komplett neu.
+- Die Schutzgrenzen bleiben gleich. Nach drei Sekunden ab 94 °C endet die Last, bei 100 °C sofort die Prüfung.
+
+### English summary
+
+A test that gets too hot no longer ends the search. The card cools down and the test is repeated up to twice. Candidates that stay too hot are skipped, and a finalist that overheats gets a lower power limit and a complete new final check. The protection limits are unchanged.
+
+## v4.3.1 · Lokaler Prüfkandidat · 22.12.2026
+
+Anlass war der erste echte Lauf von 4.3.0 auf einer RX 9070 XT und falsche Antworten eines Sprachmodells mit den Werten aus v3.5.34. Ob die GPU-Werte die falschen Antworten verursacht haben, ist noch nicht bewiesen.
+
+- **Messlücken.** Ein kurzer Aussetzer der Sensorabfrage beendet nicht mehr die ganze Suche. Der betroffene Test wird bis zu zweimal wiederholt. Rechenfehler zählen weiterhin sofort, eingefrorene oder veraltete Werte stoppen die Prüfung. Ein aktives Profil verträgt zwei verspätete Abfragen in Folge.
+- **Spannungssuche.** An der gefundenen Kante laufen jetzt eigene FP16-Matrixtests. Bei Fehlern geht die Suche schrittweise zurück. Zur Schlussprüfung gehören 60 s Matrixlast bei belegtem Grafikspeicher.
+- **Speichersuche.** Fehler der Grafiklast im VRAM-Test werden der Spannung zugeordnet und nicht mehr dem Speicher.
+- **KI-Test.** Mit KI-Testpaket prüft SweetSpot Referenz, Spannungskante und Ergebnis mit AMDs hipBLASLt. Ohne Paket bleibt eine zusätzliche Reserve von 24 mV (Standard), 36 mV (besonders stabil) oder 12 mV (aggressiv). `python sweetspot.py --ai-pack install` lädt das Paket.
+- **Windows-Start aus v3.** Die Selbstheilung erkennt jetzt auch GPU-Timeouts, die Windows nur im Anwendungsprotokoll meldet (LiveKernelEvent 116, 117, 141 und 142). Jeder Bericht zählt einmal. Skriptversion 3.5.35.2.
+
+### English summary
+
+A short gap in sensor monitoring repeats the affected test and no longer ends the search. Calculation errors still count at once. The voltage search now runs dedicated FP16 matrix tests at the edge, and the final check adds 60 s of matrix load with the graphics memory occupied. Graphics errors during a memory test are attributed to the undervolt. With the AI test pack installed, SweetSpot also checks the reference, the voltage edge and the result with AMD's hipBLASLt; without it, an extra margin applies. The v3 sign-in script now reacts to GPU timeouts that Windows only records in the Application log. Not yet verified on real hardware.
+
+## v4.3.0 · Lokaler Prüfkandidat · 21.12.2026
+
+Der Start zeigt drei Ziele und eine Zeitschätzung. **Ausgewogen** ist voreingestellt. Nur ein geprüfter Vorteil ermöglicht die Übernahme. Die wichtigsten Grenzen und die Ergebnisse stehen im [Prüfprotokoll](docs/VALIDATION.md).
+
+### Neun Durchläufe
+
+1. **Prüfplan und Bestandsaufnahme** — Ausgangsversion 4.2 archiviert, fünf Fallgruppen, Sollkriterien, Startwerte und 10 % Schlussgruppe festgelegt. Die Hardwareanbindung bleibt in den Prüfungen deaktiviert.
+2. **Einstieg und Vorprüfung** — Prüftiefe aus der Hauptauswahl entfernt. Zusätzliche Optionen aufklappbar, Vorprüfung ohne Änderung der Regler, Rückkehr zur Standardsuche. Aggressive Abstimmung nur für Experten.
+3. **Messqualität** — Aufwärmphase, Wiederholung bei Ausreißern, Driftkontrolle und abwechselnde Messungen der vorgefundenen Einstellungen und des Vorschlags. Veraltete Daten und veränderte Hintergrundlast können die Prüfung stoppen.
+4. **Suche und Ziele** — Kombinierte Nachbarsuche mit mehreren Kandidaten. Messwertabhängige Reserven, Schutz bei knappen Ergebnissen, strengere Verbrauchsregeln, Watt- und Leistungsziele sowie eigene Zusatztests.
+5. **Gegenprüfung** — Zusätzliche Wärmeprüfung bei erhöhtem Takt, Power-Limit oder gleichzeitigem Undervolting und Speicheranstieg. Rückschritt vor der endgültigen Prüfung. Grenzfälle als Regressionstests festgehalten.
+6. **Auswertung** — Prüfdetails, Pareto-Diagramm, Stabilitätskarte, Streuung, Sensorzoom und Kandidatenvergleich. Frühere Profilfassungen als Entwürfe. Diagnose und lokaler HTML-Bericht. Journal mit Geräte- und Grenzbindung.
+7. **Entwicklungsserie** — 207.000 Fälle. Nachprüfung bei Übernahme um Bandbreite und Rechenleistung erweitert. Sensoralarme bei manueller Prüfung, Übernahme und Anmeldung sperren die Aktivierung. Tastatur und kleine Ansichten überprüft.
+8. **Schlussprüfung** — 23.000 bis dahin zurückgehaltene Fälle. Identischer Suchkern, keine Anpassung an die Antworten. Die simulierten Bedienabläufe und Wiederherstellungen sind getrennt von den Suchvergleichen ausgewiesen.
+9. **Abschluss** — Ergebnisse beider Versionen nachgerechnet. Programme isoliert gebaut, die deutschen Abbildungen erneuert und die Offline-Prüfungen samt Einschränkungen dokumentiert.
+
+### English summary
+
+The guided view starts with three goals and an optional preliminary check. Repeated comparisons, stricter power and throughput checks, extra thermal headroom and renewed validation before adoption reduce incorrect recommendations in the model. Expert mode adds targets, extra tests, interactive charts, profile revisions and local HTML reports. Across 230,000 synthetic cases the search took longer and passed up more feasible improvements. No physical GPU or usability study was involved.
+
+## v4.2.0 · Lokaler Prüfkandidat · 21.12.2026
+
+### Durchlauf 1 · Suche und Bedienung
+
+- Die automatische Suche passt ihre Schritte an und untersucht Spannung, VRAM, GPU-Takt und Power-Limit zusammen. Sie wiederholt auffällige Messungen und vergleicht den Fund mit den bisherigen Einstellungen.
+- Der Einstieg behält zwei Voreinstellungen und eine Starttaste. Die Ampel erklärt die Entscheidung. Der Kostenrechner berücksichtigt den persönlichen Strompreis und die Stunden unter vergleichbarer Last.
+- Im Expertenmodus gibt es eigene Suchgrenzen, längere Prüfungen, acht einzeln wählbare Lasten, interaktive Messkurven, Profilvergleich und CSV- oder JSON-Export.
+
+### Durchlauf 2 · Fehler und Grenzfälle
+
+- In 10.240 Simulationen fielen 34 Empfehlungen knapp unter die modellierte Mindestleistung. Die Entscheidung verlangt nun einen zusätzlichen Abstand, der die beobachtete Messstreuung berücksichtigt. Ohne belastbare Verbesserung bleibt die direkte Übernahme gesperrt.
+- Speicher- und Rechenfehler führen in der automatischen Suche zu gezielten Korrekturen und einer erneuten vollständigen Prüfung. Bereits fehlgeschlagene Kombinationen werden gespeichert. Die letzte passende geprüfte Konfiguration lässt sich separat als Entwurf laden.
+- Ein Export hält die Überwachung aufrecht. Bei Ausfall des Infobereichs bleibt das Fenster erreichbar. Die Diagnose unterscheidet unter anderem Hitze, fehlende Sensordaten und Treiberfehler.
+
+### Durchlauf 3 · Abschluss
+
+- Kleine Fenster, Tastaturnavigation, Skalierung und Statusmeldungen wurden überprüft. 500 Texte liegen in zehn Sprachen vor. Die Kostenschätzung bleibt beim zugehörigen Ergebnis sichtbar.
+- Die zusätzliche Prüfung von 1.740 Expertenkombinationen fand drei Fälle, in denen das ursprüngliche Power-Limit bei fehlenden Wattwerten die gewählten Suchgrenzen verletzt hätte. Alle automatischen Testwerte werden jetzt vor dem Schreiben gegen diese Grenzen geprüft. Die Wiederherstellung bleibt möglich.
+- Fünf weitere Serien erweiterten die Prüfung auf 10.428 Expertenvarianten. Eine zuvor zu optimistische Empfehlung bei starkem Rauschen führte zu einer strengeren Bewertung. Die größte während der Suche gemessene Durchsatzstreuung fließt nun auf beiden Seiten des Vergleichs ein.
+- Zwei Abschlussserien mit zusammen 32.768 simulierten Karten ergaben 23.294 Empfehlungen. Keine davon verletzte die geprüften Modellgrenzen. Die erste Serie lieferte auf Windows und Linux den gleichen Bericht. [Auswertung](docs/SIMULATIONS.md) und [Prüfprotokoll](docs/VALIDATION.md) beschreiben die Grenzen dieser Aussage.
+- Lokale Pakete für Windows x64, Linux x86-64 und Quellcode. Keine Praxistests, Hardwarefreigabe oder Veröffentlichung.
+
+### English summary
+
+The guided view now explains when to keep the current settings and estimates energy costs. Expert mode adds search bounds, individual workloads, interactive charts, profile comparisons and measurement export. Adaptive retries require complete validation. Two offline simulation series covered 32,768 scenarios. Physical cards, operating system integrations and real recovery behavior remain unverified.
+
+## v4.1.0 · Lokaler Prüfkandidat · 21.12.2026
+
+### Durchlauf 1 · Einstieg und Suchziele
+
+- Einsteigermodus mit zwei vorausgewählten Empfehlungen, sechs erklärten Schritten, Restzeit und Messvergleich. Maximale Leistung, Ausgewogen und Leise und effizient verwenden eigene Suchgrenzen und Bewertungen.
+- Drei Sicherheitsreserven, unabhängige Suchbereiche und reines Undervolting im Expertenmodus. Frühere Anpassungen bleiben als Vergleich erhalten. Profilbibliothek pro Karte, optionaler Anmeldestart und geführte Linux-Einrichtung.
+
+### Durchlauf 2 · Fehlerfälle und Bedienung
+
+- Die Übernahme ist an ein frisches, einmal verwendbares Ergebnis, dieselbe GPU, denselben Treiber und die gesicherten Ausgangswerte gebunden. Die App prüft die Werte noch einmal unter Last.
+- Bereits die erste freigegebene Anmeldesitzung wird gegen unterbrochene Starts verriegelt. Treiberänderungen lösen bei passenden Daten eine vollständige Prüfung aus. Nach Instabilität stehen, soweit möglich, vorsichtigere Werte als Entwurf bereit.
+- Geräteauswahl bei mehreren GPUs, Vorprüfung konkurrierender Programme, Schutz vor ungeprüftem Profilwechsel und abgesicherte Rücknahme einer unvollständigen Linux-Installation.
+
+### Durchlauf 3 · Feinschliff und Pakete
+
+- Zehn lokale Oberflächensprachen, technische Hilfetexte, überarbeitete kleine Fenster, Messkurven und Vorher-nachher-Anzeige. Die mitgelieferten Bildschirmfotos zeigen Simulationen.
+- Eigene Starter für die Simulation, Linux-Desktopstarter, aktualisierte Anleitungen, Installations- und Fehlertests. [Prüfstand und ausstehende Hardwaretests](docs/VALIDATION.md).
+
+## v4.0.0 · Lokaler Prüfkandidat · 20.12.2026
+
+### Iteration 1 · Neuaufbau
+
+- Gemeinsamer Einstieg für Windows und Linux, getrennte Hardware-Backends und zentrale Capability-Matrix für RDNA 2, 3 und 4. Suchschritte folgen den Treibergrenzen bis hinunter zu 1 mV.
+- Neue Oberfläche in Dunkel und Hell mit Live-Kurven, Profilen, Lüftereditor und Hardware-Simulation.
+
+### Iteration 2 · Sicherheitsprüfung
+
+- Gerätebindung, Einzel-Readback und strikte Prüfung der Vulkan-Ergebnisse. Abbruch bei TDR, GPU-Reset, VRAM-Regression, veränderten Fehlerzählern oder fehlenden Prüfnachweisen.
+- Sicherung vor der ersten Änderung, überwachte Sitzung, Rücknahme bei Abbruch und Wiederanlaufsperre nach unterbrochener Wiederherstellung. Linux-Schreibdienst mit systemd und Polkit.
+
+### Iteration 3 · Integration
+
+- Separater Überwachungsprozess, sequenzierte ADLX-Messungen, lokaler Prüfbericht, JSON-Import und -Export sowie Prüfung alter Gerätebindungen.
+- Eigene Windows- und Linux-Pakete, Setup-Anleitungen und [Abnahmematrix](docs/VALIDATION.md). Reale Last- und Schreibtests ausstehend. Die v4-App installiert keinen Autostart und lässt bestehende v3-Profile unverändert.
+
+## Unreleased · 2026-12-20
+
+- G01–G04 bind fixed-profile results to driver readback and completed stages, distinguish tool failures from instability, and verify startup recovery on Windows and Linux.
+- The matching ADLX bridge must be rebuilt. The new Windows logon template is 3.5.35.1. Linux installations need the updated service and gpu_evidence.py. [Verification and limitations](docs/P0_RDNA4.md)
+
 ## [v3.5.34] - 2026-12-13 (built) – ADLX mixed-driver crash fix, OCCT-style variable-load & deep idle-jump tests, clock-stretching check, hardened Windows/Linux boot checks
 - **Fixed 100 %-reproducible ADLX crash (`0xC0000005` / `0xC0000374`) on older / AI AMD drivers (`rdna4_adlx_bridge.cpp`, `autotuner.py`, `app_ui.py`):** on drivers where `Initialize()` succeeded with 0 GPUs (e.g. `32.0.31044` alongside newer `amdadlx64.dll 1.5`), v3.5.30 called `Terminate()` (`FreeLibrary`) and `InitializeWithIncompatibleDriver()` inside the same process, corrupting ADLX/heap state (20+ crashes in 24 h on the owner's PC, including 3/5 Windows logon calls and false `"voltage rejected by the driver"` stops mid-tuning). Now the bridge never unloads/reloads `amdadlx64.dll` in-process: it re-execs a clean child instance with `--adlx-legacy` (also supported via `RDNA4_ADLX_LEGACY=1`), reports `adlx_legacy_mode` in `--status` / `--list-gpus` so `autotuner.py` & `app_ui.py` pass `--adlx-legacy` directly on subsequent calls, retries transient empty/crash bridge exits once, and wraps all `std::stoi` CLI parsing in `ParseIntSafe` (no more `ucrtbase` aborts on malformed args). Verified live on RX 9070 XT: 0 crashes across `--list-gpus`, `--status`, `--get-limits`, `--get-clock`, and bad-arg tests.
 - **Honest driver rejection vs. bridge error + engine bug fixes (`engine_voltage.py`, `engine_vram.py`, `engine_power.py`, `autotuner.py`, `autotuner_linux.py`):**

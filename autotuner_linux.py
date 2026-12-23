@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+"""v3 compatibility module. Direct execution goes to the shared client before any v3 initialization."""
+if __name__ == "__main__":
+    from sweetspot import main
+    raise SystemExit(main())
+
 import argparse
 import signal
 import ctypes
@@ -19,6 +24,7 @@ os.environ["DRI_PRIME"] = "1"
 from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
 import preflight
 import check_report
+from gpu_evidence import accepted
 import smart_engine
 
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -410,21 +416,37 @@ class RDNA4LinuxAutoTuner:
     def smart_apply(self, uv, vram, cap):
         self.last_apply_error = ""
         self.last_apply_rejected = False
-        r = self.bridge.set_uv(uv)
-        ok = "error" not in r
-        if not ok:
-            self.last_apply_error = str(r.get("error", ""))
-            self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
-        if vram is not None:
-            rv = self.bridge.set_vram(vram)
-            if "error" in rv:
-                ok = False
-                if not self.last_apply_error:
-                    self.last_apply_error = str(rv.get("error", ""))
-                    self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
-        if cap is not None:
-            self.bridge.set_clock_cap(cap)
-        return ok
+        for label, fn, value in (("voltage", self.bridge.set_uv, uv), ("VRAM", self.bridge.set_vram, vram),
+                                 ("clock cap", self.bridge.set_clock_cap, cap)):
+            if value is None:
+                continue
+            reply = fn(value)
+            if not accepted(reply):
+                self.last_apply_error = f"{label} not confirmed: {reply}"
+                self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
+                return False
+        return True
+
+    def confirm_profile(self, uv, vram, cap):
+        self.check_readback = "unavailable"
+        telemetry = self.bridge.get_telemetry()
+        if not accepted(telemetry) or telemetry.get("pci_bus") != self.pci_bus:
+            return False
+        lim = telemetry.get("limits", {})
+        expected_mem = vram if vram is not None else self.state.get("base_vram_mhz")
+        if lim.get("uv_cur") != uv or lim.get("mclk_cur") != expected_mem:
+            return False
+        clock = self.bridge.clock_cap_info()
+        if cap is None and clock.get("mode") == "offset":
+            cap = 0
+        if cap is not None and clock.get("current") != cap:
+            return False
+        if not self.bridge.power_matches(self.power_limit):
+            return False
+        self.check_readback = (f"sysfs voltage {lim.get('uv_cur', '?')}, memory {lim.get('mclk_cur', '?')}, "
+                               f"clock {clock.get('current')}, power {self.power_limit}%")
+        self.log("[CHECK] " + self.check_readback)
+        return True
 
     def smart_reset(self):
         self.bridge.reset()
@@ -481,7 +503,7 @@ class RDNA4LinuxAutoTuner:
             res = self.bridge.set_power_limit(0)
         else:
             res = self.bridge.set_power_limit(int(pct))
-        if "error" in res:
+        if not accepted(res):
             return False
         self.power_limit = int(pct)
         return True
@@ -549,7 +571,7 @@ class RDNA4LinuxAutoTuner:
             if 0 < hs <= target_c:
                 cool_hits += 1
                 if cool_hits >= need_cool:
-                    return
+                    return True
             else:
                 cool_hits = 0
             for _ in range(3):
@@ -967,9 +989,10 @@ class RDNA4LinuxAutoTuner:
         """Boot service with crash canary + self-healing (same rules as the Windows logon task):
         if the kernel log of the previous boot shows an amdgpu GPU reset / ring timeout, the values are made
         safer (+10 mV, -15 MHz VRAM) before applying, logged to watchdog_linux.log."""
-        self.bridge.apply_tuning(uv_mv, vram_mhz)
-        if self.clock_cap is not None:
-            self.bridge.set_clock_cap(self.clock_cap)
+        if not (self.smart_apply(uv_mv, vram_mhz, self.clock_cap) and self.smart_set_power(self.power_limit)
+                and self.confirm_profile(uv_mv, vram_mhz, self.clock_cap)):
+            reset = self.bridge.reset()
+            raise RuntimeError(f"Boot profile not installed. Reset result: {reset}")
         gpu_name = self.state.get("gpu_name", "AMD Radeon RDNA 4 GPU")
         if not self.persist:
             self.log("Persistence disabled (--no-persist): values are active until the next reboot.")
@@ -988,25 +1011,32 @@ class RDNA4LinuxAutoTuner:
             import shutil
             shutil.copyfile(os.path.join(WORK_DIR, "linux_sysfs_bridge.py"), os.path.join(PERSIST_DIR, "linux_sysfs_bridge.py"))
             os.chmod(os.path.join(PERSIST_DIR, "linux_sysfs_bridge.py"), 0o644)
+            shutil.copyfile(os.path.join(WORK_DIR, "gpu_evidence.py"), os.path.join(PERSIST_DIR, "gpu_evidence.py"))
+            os.chmod(os.path.join(PERSIST_DIR, "gpu_evidence.py"), 0o644)
             stress_src = smart_engine.tool_path(WORK_DIR)
-            if stress_src and os.path.isfile(stress_src):
-                stress_dst = os.path.join(PERSIST_DIR, "rdna4_stress")
-                shutil.copyfile(stress_src, stress_dst)
-                os.chmod(stress_dst, 0o755)
+            if not stress_src or not os.path.isfile(stress_src):
+                raise FileNotFoundError("Boot verification requires rdna4_stress")
+            stress_dst = os.path.join(PERSIST_DIR, "rdna4_stress")
+            shutil.copyfile(stress_src, stress_dst)
+            os.chmod(stress_dst, 0o755)
         except Exception as e:
-            self.log(f"[!] Could not prepare {PERSIST_DIR} for the boot service: {e} (run with sudo?)")
-            return
+            raise RuntimeError(f"Boot service preparation failed: {e}") from e
         vals_path = os.path.join(PERSIST_DIR, "sweetspot_values_linux.json")
         atomic_write_json(vals_path, vals)
         apply_py = os.path.join(PERSIST_DIR, "apply_sweetspot_linux.py")
         with open(apply_py, "w", encoding="utf-8") as f:
             f.write(f'''#!/usr/bin/env python3
-"""Boot apply for the RDNA 4 Sweet-Spot Tuner (generated): canary + self-healing + cold-boot check (v3.5.34),
-then apply via linux_sysfs_bridge. Runs as root from the root-owned folder {PERSIST_DIR} only."""
-import json, os, subprocess, sys, time
+"""Boot apply for the RDNA 4 Sweet-Spot Tuner. Run from the root-owned service directory."""
+import fcntl, json, os, sys, time
 sys.path.insert(0, {PERSIST_DIR!r})
 from linux_sysfs_bridge import RDNA4LinuxSysfsBridge
+from gpu_evidence import linux_boot
 D = {PERSIST_DIR!r}
+lease = open(os.path.join(D, "apply.lock"), "a")
+try:
+    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(3)
 def save(v):
     tmp = vals_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as vf:
@@ -1020,88 +1050,10 @@ v = {{}}
 if os.path.exists(vals_path):
     with open(vals_path, encoding="utf-8") as vf:
         v = json.load(vf)
+if not v:
+    sys.exit(2)
 b = RDNA4LinuxSysfsBridge(gpu=v.get("gpu"))
-if os.path.exists(canary):
-    b.reset(); os.remove(canary); note("Previous boot crashed right after applying -> factory values this time."); sys.exit(1)
-try:
-    k = subprocess.run(["journalctl", "-k", "-b", "-1", "--no-pager", "-q"], capture_output=True, text=True, timeout=20).stdout.lower()
-    if any(x in k for x in ("gpu reset", "ring gfx", "job timed out", "gpu recovery")) and (v["uv_mv"] < 0 or v["vram_mhz"] > v["base_vram_mhz"]):
-        old = f"{{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz"
-        v["uv_mv"] = min(0, v["uv_mv"] + v["heal_mv"]); v["vram_mhz"] = max(v["base_vram_mhz"], v["vram_mhz"] - v["heal_vram_mhz"]); v["heals"] += 1
-        note(f"amdgpu reset in the last boot -> safer values: {{old}} -> {{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz")
-        save(v)
-except Exception as e:
-    note(f"kernel log check failed: {{e}}")
-with open(canary, "w", encoding="utf-8") as cf:
-    cf.write("1")
-    cf.flush()
-    os.fsync(cf.fileno())
-b.reset()
-if v.get("power_pct"):
-    b.set_power_limit(v["power_pct"])
-b.apply_tuning(v["uv_mv"], v["vram_mhz"])
-if v.get("clock_cap") is not None:
-    b.set_clock_cap(v["clock_cap"])
-time.sleep(15)
-os.remove(canary)
-# v3.5.34 Linux cold-boot check (parity with Windows): verify tuned values on a cold card (hotspot <= 50 C)
-stress = os.path.join(D, "rdna4_stress")
-if v.get("coldboot_pending") and os.path.isfile(stress):
-    st = b.get_telemetry() or {{}}
-    hot = float(st.get("hotspot_c") or 0)
-    if 0 < hot <= 50:
-        note(f"Cold-boot check: card at {{hot:.0f}} C - testing {{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz cold...")
-        v["coldboot_attempts"] = int(v.get("coldboot_attempts") or 0) + 1
-        save(v)
-        s_args = ["--pci-bus", str(v["pci_bus"])] if v.get("pci_bus") is not None and int(v["pci_bus"]) >= 0 else []
-        fail, core_only = None, False
-        for tname, tsec in (("boost", "15"), ("idlejump", "20"), ("vram", "30"), ("gfxburst", "20")):
-            try:
-                p = subprocess.run([stress, "--test", tname, "--seconds", tsec, "--quiet"] + s_args, capture_output=True, text=True, timeout=180)
-                rc = p.returncode
-                if rc in (2, 4):
-                    detail = ""
-                    try:
-                        jline = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip().startswith("{{")][-1]
-                        j = json.loads(jline)
-                        pts = j.get("parts") or {{}}
-                        pstr = ",".join(f"{{k}}:{{n}}" for k, n in pts.items() if n)
-                        if rc == 2 and tname == "vram" and pts.get("gfx", 0) > 0 and pts.get("vram", 0) == 0 and int(j.get("pcie_errors") or 0) == 0:
-                            core_only = True
-                        detail = f"errors={{j.get('errors')}} parts=[{{pstr}}] ({{j.get('first_error', '')}})"
-                    except Exception:
-                        detail = (p.stdout or "").strip()[:160]
-                    fail = f"{{tname}} (exit {{rc}}): {{detail}}"
-                    break
-                if rc == 3:
-                    note(f"Cold-boot check: {{tname}} could not run - skipped")
-            except Exception as e:
-                fail = f"{{tname}} exception: {{e}}"
-                break
-        if fail is None:
-            v["coldboot_pending"] = False
-            v["coldboot_verified"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            note("Cold-boot check passed - the values hold on a cold card too.")
-        else:
-            b.reset()
-            old = f"{{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz"
-            if v["coldboot_attempts"] >= 3:
-                v["uv_mv"] = 0; v["vram_mhz"] = v["base_vram_mhz"]; v["coldboot_pending"] = False
-            else:
-                v["uv_mv"] = min(0, int(v["uv_mv"]) + 10)
-                if not core_only and int(v["vram_mhz"]) > int(v["base_vram_mhz"]):
-                    v["vram_mhz"] = max(int(v["base_vram_mhz"]), int(v["vram_mhz"]) - int(v.get("cold_vram_step") or 12))
-            note(f"Cold-boot check FAILED: {{fail}} -> {{old}} -> {{v['uv_mv']}} mV / {{v['vram_mhz']}} MHz")
-            if v.get("power_pct"):
-                b.set_power_limit(v["power_pct"])
-            b.apply_tuning(v["uv_mv"], v["vram_mhz"])
-            if v.get("clock_cap") is not None:
-                b.set_clock_cap(v["clock_cap"])
-        save(v)
-    elif hot > 50:
-        note(f"Cold-boot check postponed: card already at {{hot:.0f}} C - runs at the next cold boot.")
-    else:
-        note("Cold-boot check postponed: no temperature reading from the driver.")
+sys.exit(linux_boot(b, v, canary, os.path.join(D, "rdna4_stress"), save, note))
 ''')
         os.chmod(apply_py, 0o755)
         # v3.5.30: no "After=multi-user.target" – with WantedBy=multi-user.target that is an ordering cycle and systemd
@@ -1112,6 +1064,7 @@ After=systemd-modules-load.service systemd-udev-settle.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=600
 ExecStart=/usr/bin/python3 -I "{apply_py}"
 RemainAfterExit=yes
 
@@ -1121,10 +1074,10 @@ WantedBy=multi-user.target
         try:
             with open(SYSTEMD_SERVICE_PATH, "w", encoding="utf-8") as f:
                 f.write(service_content)
-            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-            subprocess.run(["systemctl", "enable", "rdna4-sweetspot.service"], capture_output=True)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, check=True, timeout=30)
+            subprocess.run(["systemctl", "enable", "rdna4-sweetspot.service"], capture_output=True, check=True, timeout=30)
         except Exception as e:
-            self.log(f"[!] Could not write systemd service: {e}")
+            raise RuntimeError(f"Boot service installation failed: {e}") from e
 
         with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
             f.write(
@@ -1146,8 +1099,7 @@ WantedBy=multi-user.target
 
     def run_check(self, mode="stock", uv=0, vram=None, power=0, minutes=10):
         """Stability check without tuning (v3.5.8, Kad-ffs' stock/manual validation): 'stock' factory values or 'custom'
-        own values (--uv/--vram/--pl). Nothing is searched; the GPU is reset to factory afterwards (the systemd service
-        re-applies tuned values at the next boot). Returns True / False / None."""
+        own values (--uv/--vram/--pl). Restore the captured tuning limits even on errors or stop."""
         if os.geteuid() != 0:
             print("[ERROR] Please run with sudo.")
             return None
@@ -1158,27 +1110,43 @@ WantedBy=multi-user.target
         self.log("=" * 72)
         self.log(f" STABILITY CHECK – {label} ({int(minutes)} min, no tuning)")
         self.log("=" * 72)
-        self.bridge.reset()
         tele = self.bridge.get_telemetry()
-        if "error" in tele:
-            self.log(f"[ERROR] {tele['error']}")
+        if not accepted(tele):
+            self.log(f"[ERROR] {tele}")
             return None
         gpu_name = tele.get("gpu_name", "AMD Radeon GPU")
         if re.search(r"RX\s*[67]\d{3}", str(gpu_name), re.I) and not self.experimental_legacy:
             self.log(f"[!] {gpu_name}: re-run with --experimental-legacy.")
             return None
-        lim = tele.get("limits") or {}
-        base = int(lim.get("mclk_cur") or 0) or tele.get("vram_mhz", 2500)
-        if mode == "stock":
-            uv, vram, power = 0, None, 0
-        if vram is not None and int(vram) == base:
-            vram = None
-        eng = smart_engine.SmartEngine(self, WORK_DIR, self.safety_mode, vram_oc=vram is not None, use_clock_cap=False,
-                                       base_vram=base, gpu_name=gpu_name, pci_bus=self.pci_bus)
+        previous = self.bridge.snapshot_tuning()
+        if not previous or previous[1] != self.pci_bus:
+            self.log("[ERROR] Cannot capture current tuning limits for restoration. Nothing changed.")
+            return None
+        eng = None
         try:
+            if not accepted(self.bridge.reset()):
+                raise RuntimeError("Initial GPU reset unconfirmed")
+            tele = self.bridge.get_telemetry()
+            if not accepted(tele) or tele.get("pci_bus") != self.pci_bus or not tele.get("limits", {}).get("mclk_cur"):
+                raise RuntimeError("Cannot confirm reset telemetry")
+            base = int(tele["limits"]["mclk_cur"])
+            self.state["base_vram_mhz"] = base
+            if mode == "stock":
+                uv, vram, power = 0, None, 0
+            if vram is not None and int(vram) == base:
+                vram = None
+            eng = smart_engine.SmartEngine(self, WORK_DIR, self.safety_mode, vram_oc=vram is not None, use_clock_cap=False,
+                                           base_vram=base, gpu_name=gpu_name, pci_bus=self.pci_bus)
             res = eng.validate(int(uv or 0), vram, int(power or 0), None, minutes, label)
+        except Exception as exc:
+            res = {"ok": None, "why": str(exc)}
         finally:
-            self.bridge.reset()
+            reply = self.bridge.restore_tuning(previous)
+            restored = accepted(reply)
+        res["restore"] = "previous tuning verified" if restored else "failed"
+        if not restored:
+            self.log(f"[ERROR] Restoration result: {reply}")
+            res.update(ok=None, why=(res.get("why", "") + " PROFILE RESTORE FAILED").strip())
         ok = res.get("ok")
         self.log("=" * 72)
         if ok:
@@ -1189,11 +1157,11 @@ WantedBy=multi-user.target
                 self.log("   Errors already at FACTORY settings – not caused by tuning (other OC tool, driver, hardware).")
         else:
             self.log(f" RESULT: check not finished ({res.get('why')}).")
-        self.log("   GPU reset to factory values; tuned values come back at the next boot (systemd service).")
+        self.log("   Previous settings restored." if restored else "[ERROR] Check driver settings.")
         # v3.5.33: the same stability report file as on Windows (stability_reports/ next to the program)
         try:
             import platform
-            plain = {"check": True, "mode": mode, "ok": ok, "why": res.get("why", ""), "minutes": int(minutes),
+            plain = {**res, "check": True, "mode": mode, "ok": ok, "why": res.get("why", ""), "minutes": int(minutes),
                      "rounds": res.get("rounds", 0), "hot_max": res.get("hot_max"), "uv": int(uv or 0), "vram": vram, "power": int(power or 0)}
             path = check_report.save_report(WORK_DIR, check_report.build_report(
                 plain, getattr(eng, "check_tests", None), gpu=gpu_name, driver="Linux " + platform.release()))
@@ -1533,7 +1501,44 @@ WantedBy=multi-user.target
         return True
 
 
-if __name__ == "__main__":
+def reset_and_disable(bridge):
+    """Report a partial reset as an error even if the other half succeeded."""
+    import contextlib
+    lock_path = os.path.join(PERSIST_DIR, "apply.lock")
+    with open(lock_path, "a+b") if os.path.isdir(PERSIST_DIR) else contextlib.nullcontext() as lease:
+        if lease:
+            import fcntl
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        vals_path = os.path.join(PERSIST_DIR, "sweetspot_values_linux.json")
+        memory = None
+        if os.path.exists(vals_path):
+            with open(vals_path, encoding="utf-8") as file:
+                vals = json.load(file)
+            if vals.get("gpu") not in (bridge.pci_slot, bridge.card_name) or vals.get("pci_bus") != bridge.pci_bus:
+                raise RuntimeError("Stored profile does not match the selected device")
+            memory = vals.get("base_vram_mhz")
+            vals.update(blocked=True, last_apply=None, coldboot_verified=None, coldboot_profile=None)
+            atomic_write_json(vals_path, vals)
+        failures = []
+        if os.path.exists(SYSTEMD_SERVICE_PATH):
+            try:
+                subprocess.run(["systemctl", "disable", "--now", "rdna4-sweetspot.service"],
+                               check=True, capture_output=True, timeout=30)
+                os.unlink(SYSTEMD_SERVICE_PATH)
+                subprocess.run(["systemctl", "daemon-reload"], check=True, capture_output=True, timeout=30)
+            except Exception as exc:
+                failures.append(f"Service removal unconfirmed ({exc})")
+        result = bridge.reset(expected_memory=memory)
+        if not accepted(result):
+            failures.append(f"GPU reset unconfirmed ({result})")
+        if failures:
+            raise RuntimeError(", ".join(failures))
+        marker = os.path.join(PERSIST_DIR, "boot_canary_linux.lock")
+        if os.path.isfile(marker):
+            os.unlink(marker)
+
+
+def legacy_cli():
     parser = argparse.ArgumentParser(description="AMD RDNA 4 Autonomous Sweet-Spot Studio (Linux)")
     parser.add_argument("--preset", choices=["stable", "standard", "aggressive", "rock_solid", "balanced"], default="stable",
                         help="Stability preset: stable (zero errors, largest reserve) | standard | aggressive")
@@ -1582,27 +1587,14 @@ if __name__ == "__main__":
             od = "OverDrive OK" if g["overdrive"] else "no OverDrive"
             print(f"  {g['card']}  |  bus {g['pci_bus']} ({g['pci_slot']})  |  {g['type']:10s}  |  {g['vram_mb']} MB  |  {od}  |  {g['name']}")
         sys.exit(0)
-    if args.reset:      # v3.5.17: the Linux counterpart of the app's "Back to factory" button
-        ok = True
+    if args.reset:
         try:
-            r = RDNA4LinuxSysfsBridge(gpu=args.gpu).reset()
-            if isinstance(r, dict) and r.get("error"):
-                raise RuntimeError(r["error"])
-            print("GPU reset to factory values.")
-        except Exception as e:
-            ok = False
-            print(f"GPU reset failed: {e} (run with sudo?)")
-        if os.path.exists(SYSTEMD_SERVICE_PATH):
-            try:
-                subprocess.run(["systemctl", "disable", "--now", "rdna4-sweetspot.service"], check=False,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                os.remove(SYSTEMD_SERVICE_PATH)
-                subprocess.run(["systemctl", "daemon-reload"], check=False)
-                print("Boot service rdna4-sweetspot.service removed.")
-            except Exception as e:
-                ok = False
-                print(f"Could not remove the boot service: {e} (run with sudo?)")
-        sys.exit(0 if ok else 1)
+            reset_and_disable(RDNA4LinuxSysfsBridge(gpu=args.gpu))
+            print("OverDrive reset acknowledged. Power cap verified. Tuner service removed or absent.")
+        except Exception as exc:
+            print(f"Reset incomplete: {exc}")
+            sys.exit(1)
+        sys.exit(0)
     if args.ai_pack_install or args.ai_pack_remove:
         import ai_pack
         if args.ai_pack_remove:

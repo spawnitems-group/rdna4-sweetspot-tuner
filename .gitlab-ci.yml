@@ -1,4 +1,4 @@
-# RDNA 4 Sweet-Spot Tuner - GitLab CI (v3.5.33)
+# SweetSpot Tuner - GitLab CI (v4)
 #   test    : code check (ruff) + unit tests and the simulated full tuning run on Python 3.10-3.13, PowerShell syntax
 #             check of the Windows sign-in script (every push / merge request)
 #   build   : Windows exes + ZIP on GitLab's hosted Windows runner (automatic for version tags, a manual button on other
@@ -29,13 +29,27 @@ unit_tests:
     matrix:
       - PY: ["3.10", "3.11", "3.12", "3.13"]
   script:
-    - python -m py_compile *.py tests/*.py
+    - python -m compileall -q backends capabilities engine profiles startup ui tests *.py
+    - for gen in 2 3 4; do python sweetspot.py --dry-run --rdna $gen search --output "mock-$gen.json" && python sweetspot.py --dry-run --rdna $gen check --profile "mock-$gen.json" || exit 1; done
+    - python sweetspot.py --dry-run --voltage-only search
+    - python sweetspot.py --dry-run --goal quiet --safety stable search
+    - python sweetspot.py --dry-run --stage alu single
+    - python sweetspot.py --dry-run --depth quick search
+    - python sweetspot.py --dry-run --depth extended --max-watts 250 --min-rate-pct 98 search
+    - python tools/simulate_fleet.py --count 432 --seed 481516 --strict-goals
     - python -m unittest discover -s tests -v
     # whole smart-engine run against a simulated GPU (deterministic): must end with a RESULT line for every preset
     - for p in rock_solid balanced aggressive; do python tests/run_sim.py $p 1 > sim_$p.log 2>&1; grep -q "^RESULT {'uv'" sim_$p.log || { tail -30 sim_$p.log; exit 1; }; done
 
 # v3.5.33: the Windows sign-in script carries the crash canary, self-healing and cold-boot check - a syntax error there
 # would switch them all off without a message, so the generated script is parsed by PowerShell on every push
+linux_verifier:
+  stage: test
+  image: gcc:14
+  script:
+    - sh build_linux.sh
+    - ./rdna4_stress --help
+
 logon_script_render:
   stage: test
   image: python:3.12-slim
@@ -64,11 +78,10 @@ build_windows:
     - git clone --depth 1 --branch $env:ADLX_REF $env:ADLX_REPO ADLX
     - python -m pip install --quiet "pyinstaller>=6.10,<7"
     - cmd /c "Build_Windows.bat < NUL"
-    # Build_Windows.bat keeps the old exe when a compile fails (local convenience) - in CI a missing exe must fail the job
-    - foreach ($f in 'RX9070XT_SweetSpot_Tuner.exe','rdna4_adlx_bridge.exe','rdna4_stress.exe','rdna4_aiprobe.exe') { if (-not (Test-Path $f)) { throw "$f was not built" } }
+    - foreach ($g in 2,3,4) { & .\dist\SweetSpot\SweetSpot.exe --dry-run --rdna $g search; if ($LASTEXITCODE -ne 0) { throw "Simulation failed" } }
     - $ver = (Select-String -Path app_ui.py -Pattern '^APP_VERSION = "(v[\d.]+)"').Matches[0].Groups[1].Value
     - New-Item -ItemType Directory -Force out | Out-Null
-    - Compress-Archive -Path RX9070XT_SweetSpot_Tuner.exe,_internal,rdna4_adlx_bridge.exe,rdna4_stress.exe,rdna4_aiprobe.exe,ai_stress.py,CREATE_DESKTOP_SHORTCUT.bat,README.md,LICENSE -DestinationPath "out\SweetSpot-Tuner-$ver-windows.zip" -Force
+    - Compress-Archive -Path dist\SweetSpot\* -DestinationPath "out\SweetSpot-Tuner-$ver-windows.zip" -Force
     - Copy-Item "out\SweetSpot-Tuner-$ver-windows.zip" out\package.zip
   artifacts:
     paths: [out/package.zip]

@@ -66,6 +66,7 @@ class TestGpuSelection(unittest.TestCase):
         sel_fallback = autotuner.pick_default_gpu(gpus, preferred_uid=99999)
         self.assertEqual(sel_fallback["unique_id"], 3072)
 
+    @unittest.skipUnless(os.environ.get("SWEETSPOT_LIVE_TESTS") == "1", "Hardware tests require explicit opt-in")
     def test_live_list_radeon_gpus(self):
         if os.name != "nt" or not os.path.exists(autotuner.BRIDGE_EXE):
             self.skipTest("Windows ADLX bridge not present")

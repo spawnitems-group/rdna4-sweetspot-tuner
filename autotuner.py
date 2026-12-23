@@ -15,6 +15,7 @@ import traceback
 from ctypes import wintypes
 from datetime import datetime
 from vram_preflight import run_vram_preflight
+from gpu_evidence import accepted
 import check_report
 import smart_engine
 import windows_logon_script
@@ -652,8 +653,10 @@ class RDNA4AutoTuner:
         # Now the active curve (fan boost if active, else the user's curve) is re-applied after EVERY reset.
         if args and args[0] == "--reset" and not getattr(self, "_final_reset", False):
             fa = getattr(self, "_boost_fan_args", None) or (self.fan_args() if getattr(self, "fan_cfg", None) else None)
-            if fa:
-                self._call_bridge(["--set-fan"] + fa, quiet=True)
+            if fa and accepted(res):
+                fan = self._call_bridge(["--set-fan"] + fa, quiet=True)
+                if not accepted(fan):
+                    return {"error": "Reset acknowledged but fan restore failed"}
         return res
 
     def _call_bridge(self, args, quiet=False):
@@ -682,6 +685,8 @@ class RDNA4AutoTuner:
                 if out:
                     try:
                         parsed = json.loads(out)
+                        if rc != 0 and "error" not in parsed:
+                            return {"error": f"Bridge command exited with {rc}"}
                         if parsed.get("adlx_legacy_mode"):
                             _ADLX_LEGACY_MODE = True
                         if "error" in parsed and not quiet:
@@ -1370,7 +1375,7 @@ class RDNA4AutoTuner:
             if 0 < hs <= target_c:
                 cool_hits += 1
                 if cool_hits >= need_cool:
-                    return
+                    return True
             else:
                 cool_hits = 0
             for _ in range(3):
@@ -1667,15 +1672,14 @@ class RDNA4AutoTuner:
 
     def export_adrenalin_profile_and_autostart(self, uv_mv, vram_mhz, summary_line):
         fa = self.fan_args()
-        if fa:
-            fres = self.call_bridge(["--set-fan"] + fa, quiet=True)
-            self.log("Your fan curve was restored." if "error" not in fres else f"[!] Fan curve could not be restored: {str(fres['error'])[:120]}")
-        self.call_bridge(["--set-uv", uv_mv])
-        if self.vram_oc:
-            self.call_bridge(["--set-vram", vram_mhz, self.ft])
-        if self.clock_cap is not None:
-            self.call_bridge(["--set-clock", self.clock_cap], quiet=True)
-        self.reapply_power()
+        if (not self._same_gpu(self.call_bridge(["--status"], quiet=True))
+                or not self.smart_apply(uv_mv, vram_mhz if self.vram_oc else None, self.clock_cap)
+                or not self.smart_set_power(self.power_limit)
+                or (fa and not accepted(self.call_bridge(["--set-fan"] + fa, quiet=True)))
+                or not self._fan_matches(fa)
+                or not self.confirm_profile(uv_mv, vram_mhz if self.vram_oc else None, self.clock_cap)):
+            self._restore_after_check(self._load_values())
+            raise RuntimeError("Profile export stopped. Final GPU settings not confirmed.")
 
         gpu_name = self.state.get("gpu_name", "AMD Radeon RDNA 4 GPU")
         safe_tag = re.sub(r'[^A-Za-z0-9]', '', gpu_name) or "RDNA4"
@@ -1735,8 +1739,9 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         with open(CHEATSHEET_PATH, "w", encoding="utf-8") as f:
             f.write(cheatsheet)
 
-        if os.path.exists(BRIDGE_EXE) and self.autostart:
-            self.install_logon_apply(uv_mv, vram_mhz, fa)
+        if self.autostart and not self.install_logon_apply(uv_mv, vram_mhz, fa):
+            raise RuntimeError("Profile applied, but startup registration failed.")
+        return True
 
     def _volt_line(self, uv_mv):
         """Adrenalin shows an offset on RX 9000, but an absolute max voltage on RX 6000/7000 (stock + offset)."""
@@ -1835,6 +1840,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                      "tests these values on the cold card (idle, load jumps, memory) and makes them safer automatically if needed.")
         else:
             self.log(f"[!] Logon task could not be created: {(r.stderr or r.stdout).strip()[:160]}")
+        return r.returncode == 0
 
     # ------------------------------------------------------------------------------------------------
     # Smart engine platform contract (see smart_engine.REQUIRED_PLATFORM_METHODS) – Linux implements the same.
@@ -1855,22 +1861,78 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
     def smart_apply(self, uv, vram, cap):
         self.last_apply_error = ""
         self.last_apply_rejected = False
-        r = self.call_bridge(["--set-uv", uv], quiet=True)
-        ok = "error" not in r
-        if not ok:
-            self.last_apply_error = str(r.get("error", ""))
-            self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
+        requests = [(["--set-uv", uv], {"applied_uv_mv": uv})]
         if vram is not None:
-            rv = self.call_bridge(["--set-vram", vram, self.ft], quiet=True)
-            if "error" in rv:
-                ok = False
-                if not self.last_apply_error:
-                    self.last_apply_error = str(rv.get("error", ""))
-                    self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
+            requests.append((["--set-vram", vram, self.ft], {"vram_mhz": vram, "fast_timing": self.ft}))
         if cap is not None:
-            self.call_bridge(["--set-clock", cap], quiet=True)
+            requests.append((["--set-clock", cap], {"applied_max_freq": cap}))
+        for args, expected in requests:
+            r = self.call_bridge(args, quiet=True)
+            if not accepted(r) or any(r.get(key) != value for key, value in expected.items()):
+                self.last_apply_error = f"{args[0]}: {r.get('error', 'unconfirmed or mismatched reply')}"
+                self.last_apply_rejected = self._is_range_rejection(self.last_apply_error)
+                return False
         self.emit_telemetry(uv_mv=uv, vram_mhz=vram or self.state.get("base_vram_mhz"))
-        return ok
+        return True
+
+    def confirm_profile(self, uv, vram, cap):
+        """Read the actual driver limits from the same GPU. An echo alone cannot prove application."""
+        self.check_readback = "unavailable"
+        tele = self.call_bridge(["--status"], quiet=True)
+        if not self._same_gpu(tele):
+            return False
+        lim = self.call_bridge(["--get-limits"], quiet=True)
+        if not accepted(lim):
+            return False
+        freq = self.call_bridge(["--get-clock"], quiet=True)
+        actual = (lim.get("volt_cur"), lim.get("vram_cur"), lim.get("timing_cur"),
+                  lim.get("power_cur"), freq.get("current") if accepted(freq) else None)
+        self.check_readback = ("ADLX voltage %s, memory %s, timing %s, power %s, clock %s" % actual)
+        self.log("[CHECK] " + self.check_readback)
+        if self.is_legacy_rdna:
+            if not lim.get("volt_has_default"):
+                return False
+            uv += lim["volt_default"]
+        expected_mem = vram if vram is not None else (lim.get("vram_default") or self.state.get("base_vram_mhz"))
+        if actual[:2] != (uv, expected_mem) or actual[3] != self.power_limit:
+            return False
+        if vram is not None and actual[2] != self.ft:
+            return False
+        if cap is None and accepted(freq):
+            cap = freq.get("default") if freq.get("has_default") else (0 if freq.get("min", 0) < 0 else None)
+        return cap is not None and actual[4] == cap
+
+    def _same_gpu(self, tele):
+        return (accepted(tele) and self.gpu_id is not None and self.pci_bus is not None and self.pci_bus >= 0
+                and self.gpu_id == tele.get("unique_id") and self.pci_bus == tele.get("pci_bus"))
+
+    def _capture_check_profile(self, lim):
+        if not accepted(lim) or type(lim.get("at_factory")) is not bool:
+            return None
+        if lim["at_factory"]:
+            self.fan_cfg = None
+            return dict(snapshot=True, factory=True)
+        clock = self.call_bridge(["--get-clock"], quiet=True)
+        fan = self.call_bridge(["--get-fan"], quiet=True)
+        if (not accepted(lim) or not accepted(clock) or not accepted(fan) or not fan.get("curve")
+                or clock.get("current") is None or any(type(lim.get(k)) is not int for k in
+                    ("volt_cur", "vram_cur", "power_cur", "timing_cur"))
+                or lim["timing_cur"] not in (0, 1) or lim["vram_cur"] <= 0
+                or (self.is_legacy_rdna and not lim.get("volt_has_default"))):
+            return None
+        uv = lim["volt_cur"] - (lim["volt_default"] if self.is_legacy_rdna else 0)
+        if self.keep_fan:
+            self.fan_cfg = fan
+        return dict(snapshot=True, uv_mv=uv, vram_mhz=lim["vram_cur"], vram_oc=True, fast_timing=lim["timing_cur"],
+                    power_pct=lim["power_cur"], clock_cap=clock["current"],
+                    fan=[int(bool(fan.get("zero_rpm"))), ",".join(f"{int(t)}:{int(sp)}" for t, sp in fan["curve"])])
+
+    def _fan_matches(self, args):
+        if not args:
+            return True
+        reply = self.call_bridge(["--get-fan"], quiet=True)
+        return (accepted(reply) and reply.get("zero_rpm") == int(args[0])
+                and ",".join(f"{t}:{sp}" for t, sp in reply.get("curve", [])) == args[1])
 
     def smart_set_fast_timing(self, on):
         """Engine switched Fast Timing off because it was not stable hot (v3.5.8)."""
@@ -1995,7 +2057,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
     def smart_set_power(self, pct):
         r = self.call_bridge(["--set-power", pct], quiet=True)
-        if "error" in r:
+        if not accepted(r) or r.get("power_limit_pct") != int(pct):
             return False
         self.power_limit = int(pct)
         return True
@@ -2057,7 +2119,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         return True
 
     def smart_cooldown(self, target_c, max_wait_s):
-        self.cooldown_gate(target_c=target_c, max_wait_sec=max_wait_s)
+        return self.cooldown_gate(target_c=target_c, max_wait_sec=max_wait_s) is True
 
     _SMART_PHASE = {"selfcheck": "baseline", "clock_cap": "undervolt", "voltage": "undervolt", "vram": "vram",
                     "power": "power", "refine": "ai_hardening", "harden": "ai_hardening"}
@@ -2089,6 +2151,53 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         except Exception:
             return None
 
+    def _autoapply_tasks(self):
+        import csv
+        r = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                           errors="replace", timeout=20, creationflags=CREATE_NO_WINDOW)
+        registered = {row[0].casefold() for row in csv.reader(r.stdout.splitlines()) if row and row[0].startswith("\\")}
+        if r.returncode or not registered:
+            raise RuntimeError("Cannot verify scheduled tasks")
+        return [name for name in AUTOSTART_TASKS if "\\" + name.casefold() in registered]
+
+    def factory_reset_and_disable(self):
+        """Reset the selected device and remove only this tuner's tasks. Caller handles inactive file cleanup."""
+        import contextlib
+        lock = os.path.join(SECURE_DIR, "apply.lock")
+        with open(lock, "a+b") if os.path.isdir(SECURE_DIR) else contextlib.nullcontext():
+            if not self._same_gpu(self._call_bridge(["--status"], quiet=True)):
+                raise RuntimeError("GPU identity not confirmed")
+            previous = self._load_values()
+            if isinstance(previous, dict):
+                if (previous.get("gpu_id", self.gpu_id) != self.gpu_id
+                        or previous.get("pci_bus", self.pci_bus) != self.pci_bus):
+                    raise RuntimeError("Saved profile belongs to a different GPU")
+                previous.update(blocked=True, last_apply=None, coldboot_verified=None, coldboot_profile=None)
+                atomic_write_json(os.path.join(WORK_DIR, "sweetspot_values.json"), previous)
+
+            failures = []
+            try:
+                for name in self._autoapply_tasks():
+                    r = subprocess.run(["schtasks", "/Delete", "/TN", name, "/F"], capture_output=True,
+                                       timeout=15, creationflags=CREATE_NO_WINDOW)
+                    if r.returncode:
+                        failures.append("task removal failed")
+                if self._autoapply_tasks():
+                    failures.append("auto-apply task still present")
+            except Exception as exc:
+                failures.append(str(exc))
+            reply = self._call_bridge(["--reset"], quiet=True)
+            after = self._call_bridge(["--get-limits"], quiet=True)
+            if (not accepted(reply) or reply.get("action") != "reset_to_factory" or reply.get("at_factory") is not True
+                    or not accepted(after) or after.get("at_factory") is not True
+                    or not self._same_gpu(self._call_bridge(["--status"], quiet=True))):
+                failures.append("factory reset not confirmed")
+            if failures:
+                raise RuntimeError(", ".join(failures))
+            canary = os.path.join(WORK_DIR, "boot_canary.lock")
+            if os.path.isfile(canary):
+                os.unlink(canary)
+
     def _logon_task_exists(self):
         for task in AUTOSTART_TASKS:
             r = subprocess.run(["schtasks", "/Query", "/TN", task], capture_output=True, creationflags=CREATE_NO_WINDOW)
@@ -2098,27 +2207,54 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
 
     def _restore_after_check(self, vals):
         self._final_reset = False
-        self.call_bridge(["--reset"], quiet=True)           # also re-applies the kept fan curve (call_bridge)
-        time.sleep(0.8)
-        if vals and self._logon_task_exists():
-            self.call_bridge(["--set-uv", int(vals.get("uv_mv", 0))], quiet=True)
-            if vals.get("vram_oc"):
-                self.call_bridge(["--set-vram", int(vals["vram_mhz"]), int(vals.get("fast_timing", 0))], quiet=True)
-            if int(vals.get("power_pct") or 0):
-                self.call_bridge(["--set-power", int(vals["power_pct"])], quiet=True)
-            if vals.get("clock_cap") is not None:
-                self.call_bridge(["--set-clock", vals["clock_cap"]], quiet=True)
-            if vals.get("fan"):
-                self.call_bridge(["--set-fan"] + list(vals["fan"]), quiet=True)
-            self.log("Your tuned values are active again (as at every Windows start).")
-        else:
-            self.log("Factory values are active again.")
+        def require(args):
+            reply = self.call_bridge(args, quiet=True)
+            if not accepted(reply):
+                raise RuntimeError(f"{args[0]} unconfirmed: {reply}")
+        if not self._same_gpu(self.call_bridge(["--status"], quiet=True)):
+            self.log("[ERROR] GPU identity changed. Restoration blocked.")
+            return False
+        try:
+            require(["--reset"])
+            time.sleep(0.8)
+            if vals and vals.get("snapshot") and vals.get("factory"):
+                limits = self.call_bridge(["--get-limits"], quiet=True)
+                if not accepted(limits) or limits.get("at_factory") is not True:
+                    raise RuntimeError("Factory reset not confirmed")
+                self.log("[CHECK] Previous factory state verified.")
+            elif vals and not vals.get("blocked") and (vals.get("snapshot") or self._logon_task_exists()):
+                previous_ft = self.ft
+                try:
+                    self.ft = int(vals.get("fast_timing", 0))
+                    uv = int(vals.get("uv_mv", 0))
+                    ram = int(vals["vram_mhz"]) if vals.get("vram_oc") else None
+                    cap = vals.get("clock_cap")
+                    if not self.smart_apply(uv, ram, cap) or not self.smart_set_power(int(vals.get("power_pct") or 0)):
+                        raise RuntimeError(self.last_apply_error or "power restore failed")
+                    if vals.get("fan"):
+                        require(["--set-fan"] + list(vals["fan"]))
+                    if not self._fan_matches(vals.get("fan")) or not self.confirm_profile(uv, ram, cap):
+                        raise RuntimeError("restore readback mismatch")
+                finally:
+                    self.ft = previous_ft
+                self.log("[CHECK] Previous profile restored and verified.")
+            else:
+                self.log("[CHECK] Reset acknowledged. Retained fan settings may still apply.")
+            return True
+        except Exception as exc:
+            self.log(f"[ERROR] Restore failed: {exc}")
+            if not self._same_gpu(self.call_bridge(["--status"], quiet=True)):
+                return False
+            fallback = self.call_bridge(["--reset"], quiet=True)
+            self.log("[WARN] Fallback reset acknowledged." if accepted(fallback) else "[ERROR] RESET INCOMPLETE.")
+            return False
 
     def run_check(self, mode="stock", uv=0, vram=None, power=None, minutes=10):
         """mode: 'stock' | 'tuned' | 'custom'. Returns True (stable), False (errors) or None (could not run)."""
         self._run_start_t = time.time()
         self._progress_val = 0.0
         self.check_values = None
+        self.result_plain = None
         label = self.CHECK_LABEL.get(mode, mode)
         vals = self._load_values()
         self.log("=" * 72)
@@ -2143,13 +2279,9 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                 self.log("[!] Voltage offset must be between -300 and 0 mV.")
                 return None
             power = int(power or 0)
-        if self.keep_fan:
-            fan = self.call_bridge(["--get-fan"], quiet=True)
-            if "error" not in fan and fan.get("curve"):
-                self.fan_cfg = fan
         tele = self.call_bridge(["--status"])
-        if "error" in tele:
-            self.log(f"[ERROR] Could not read GPU telemetry: {tele['error']}")
+        if not self._same_gpu(tele):
+            self.log(f"[ERROR] Could not read GPU telemetry: {tele}")
             return None
         gpu_name = tele.get("gpu_name") or detect_radeon_gpu_name(self.gpu_id)
         self.state["gpu_name"] = gpu_name
@@ -2170,18 +2302,33 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
             if vram < 1000 or (vmax and vram > vmax):
                 self.log(f"[!] Memory clock {vram} MHz is outside the driver range ({self.drv_limits.get('vram_min')}..{vmax} MHz).")
                 return None
-            if vram == base:
+            if vram == base and not self.ft:
                 vram = None
         bus_tag = f" (PCI bus {self.pci_bus})" if self.pci_bus is not None else ""
         self.log(f"GPU: {gpu_name}{bus_tag} | factory memory clock {base} MHz | hotspot now {tele.get('hotspot_c', '?')} °C")
-        self.call_bridge(["--reset"], quiet=True)
-        time.sleep(0.8)
+        if vals and any(vals.get(k) is not None and vals[k] != tele.get(t)
+                        for k, t in (("gpu_id", "unique_id"), ("pci_bus", "pci_bus"))):
+            self.log("[ERROR] Saved GPU identity mismatch. Nothing applied.")
+            return None
+        previous = self._capture_check_profile(lim)
+        if previous is None:
+            self.log("[ERROR] Incomplete GPU snapshot. Use the matching ADLX bridge. No changes made.")
+            return None
         eng = smart_engine.SmartEngine(self, WORK_DIR, self.safety_mode, vram_oc=vram is not None, use_clock_cap=False,
                                        base_vram=base, gpu_name=gpu_name, pci_bus=self.pci_bus)
         try:
+            reset = self.call_bridge(["--reset"], quiet=True)
+            if not accepted(reset) or reset.get("at_factory") is not True:
+                raise RuntimeError("Initial GPU reset not confirmed")
+            time.sleep(0.8)
             res = eng.validate(uv, vram, power, cap, minutes, label)
+        except Exception as exc:
+            res = {"ok": None, "why": str(exc)}
         finally:
-            self._restore_after_check(vals)
+            restored = self._restore_after_check(previous)
+        res["restore"] = "previous tuning verified" if restored else "failed"
+        if not restored:
+            res.update(ok=None, why=(res.get("why", "") + " Profile restore failed. See log.").strip())
         ok = res.get("ok")
         self.check_values = (uv, vram, power) if ok and mode == "custom" else None
         hot = f", hotspot up to {res['hot_max']} °C" if res.get("hot_max") else ""
@@ -2199,7 +2346,7 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         else:
             self.log(f" RESULT: check not finished ({res.get('why')}).")
         self.log("=" * 72)
-        self.result_plain = {"check": True, "mode": mode, "ok": ok, "why": res.get("why", ""), "minutes": int(minutes),
+        self.result_plain = {**res, "check": True, "mode": mode, "ok": ok, "why": res.get("why", ""), "minutes": int(minutes),
                              "rounds": res.get("rounds", 0), "hot_max": res.get("hot_max"), "uv": uv, "vram": vram, "power": power}
         # v3.5.33: a stability report file (every test with runs, errors, temperatures) - to keep or attach to an RMA
         try:
@@ -2222,9 +2369,21 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
         self.vram_oc = vram is not None
         self.power_limit = int(power or 0)
         self.clock_cap, self.cap_mhz = None, 0
-        self.export_adrenalin_profile_and_autostart(int(uv), int(vram or self.state.get("base_vram_mhz", 2500)),
-                                                    "own values – stability check passed")
-        self.log(f"[OK] Own values applied and kept at Windows start: {uv} mV | VRAM {vram or 'factory'} | power limit {self.power_limit:+d} %.")
+        if not self._same_gpu(self.call_bridge(["--status"], quiet=True)):
+            return False
+        before = self._capture_check_profile(self.call_bridge(["--get-limits"], quiet=True))
+        if before is None:
+            return False
+        try:
+            reset = self.call_bridge(["--reset"], quiet=True)
+            if not accepted(reset) or reset.get("at_factory") is not True:
+                raise RuntimeError("Pre-apply reset unconfirmed")
+            self.export_adrenalin_profile_and_autostart(int(uv), int(vram or self.state.get("base_vram_mhz", 2500)),
+                                                       "own values – stability check passed")
+        except Exception:
+            self._restore_after_check(before)
+            raise
+        self.log(f"[OK] Own values applied (autostart={self.autostart}): {uv} mV | VRAM {vram or 'factory'} | power limit {self.power_limit:+d} %.")
         return True
 
     def open_log_on_failure(self):
@@ -2792,6 +2951,10 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     f"Clock: {base_clk} -> {final_clk} MHz | "
                     f"Power: {base_pwr} -> {final_pwr} W"
                 )
+                if self.stop_event.is_set():
+                    self._restore_after_check(self._load_values())
+                    return False
+                self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
                 # plain-language result for the UI result card (v3.5.8)
                 self.result_plain = {"uv": final_uv, "vram": final_vram if self.vram_oc else None, "pwr0": base_pwr, "pwr1": final_pwr,
                                      "clk0": base_clk, "clk1": final_clk, "eff_gain": eff_gain_pct,
@@ -2818,7 +2981,6 @@ Manual Reference Values in AMD Software: Adrenalin Edition:
                     f"- **Telemetry:** {summary}\n"
                 ) + self._build_llm_digest()
                 self.emit_telemetry(phase="completed", progress=1.0, eta_sec=0, uv_mv=final_uv, vram_mhz=final_vram, gflops=final_gflops, eff=final_eff)
-                self.export_adrenalin_profile_and_autostart(final_uv, final_vram, summary)
                 self.log("=" * 72)
                 self.log(" SUCCESS! " + ("Error-counted, hardened" if smart_used else "Progressive-Funnel & Hot-VRAM Verified") + " sweet spot applied:")
                 self.log(f"   * Safety Preset  : {self.profile_cfg['label']}")

@@ -1,4 +1,5 @@
 """Smart engine, part 1: running rdna4_stress, crash/hang guard, card profile, self-check (split out of smart_engine.py in v3.5.33, code unchanged)."""
+from gpu_evidence import outcome, read_result
 import json
 import os
 import subprocess
@@ -97,7 +98,7 @@ class EngineRunnerMixin:
         out = {"text": ""}
         reader = threading.Thread(target=lambda: out.__setitem__("text", proc.stdout.read()), daemon=True)
         reader.start()
-        thermal = False
+        aborted = thermal = timed_out = False
         hot_hits = 0
         hard_hits = 0
         limit = seconds + 90
@@ -116,9 +117,11 @@ class EngineRunnerMixin:
         try:
             while proc.poll() is None:
                 if self.stopped():
+                    aborted = True
                     proc.kill()
-                    return {"verdict": "aborted"}
+                    break
                 if time.time() - t0 > limit:
+                    timed_out = True
                     proc.kill()
                     break
                 samples = stream.drain() if stream is not None else []
@@ -149,17 +152,19 @@ class EngineRunnerMixin:
                 self.report()
                 time.sleep(poll_sleep)
         finally:
-            if stream is not None:
-                stream.close()
-        reader.join(timeout=5)
-        res = {}
-        for line in (out["text"] or "").splitlines():
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    res = json.loads(line)
-                except ValueError:
-                    pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+                reader.join(timeout=5)
+            finally:
+                proc.stdout.close()
+                if stream is not None:
+                    stream.close()
+        if aborted:
+            return {"verdict": "aborted"}
+        obj = read_result(out["text"])
+        res = obj if isinstance(obj, dict) else {}
         rc = proc.returncode
         res["rc"] = rc
         # v3.5.29: exclude idle startup readings (< 45 W during shader/BLAS init) from pwr_avg when active load samples exist
@@ -174,6 +179,10 @@ class EngineRunnerMixin:
         if thermal:
             res["verdict"] = "thermal"
             res["note"] = f"hotspot {tele['hot']:.0f} °C, limit {MAX_HOTSPOT_C:.0f} °C"
+        elif getattr(self, "_validating", False) and not reset_seen and (
+                timed_out or outcome(rc, res, test, seconds, self.pci_bus) == "tool_error"):
+            res["verdict"] = "unusable"
+            res["note"] = "tool timeout" if timed_out else "unconfirmed, short or mismatched stress result"
         elif rc == 0 and res.get("ok") and not reset_seen:
             res["verdict"] = "pass"
         elif rc == 2:
@@ -195,7 +204,7 @@ class EngineRunnerMixin:
                 res["collapse"] = True
                 res["note"] = (f"collapse: {res.get('errors', '?')} wrong results"
                                + (f", the {seconds:g} s test took {res['elapsed']:.0f} s" if stalled else ""))
-        if res["verdict"] == "crash" or res.get("collapse"):
+        if (res["verdict"] == "crash" or res.get("collapse")) and not getattr(self, "_validating", False):
             self.p.smart_reset()
             time.sleep(3.0)
             if res.get("collapse") and self.vram_oc and self.vram and self.vram > self.base_vram:
@@ -258,7 +267,9 @@ class EngineRunnerMixin:
     # ------------------------------------------------------------------------------------------ phases
     def selfcheck(self):
         self.log(f"Smart engine {ENGINE_VERSION}: self-check of the stress tool at factory settings (20 s)...")
-        self.apply(0, self.base_vram)
+        if self.apply(0, self.base_vram) is not True:
+            self.log("[!] Factory profile was not confirmed. No load started.")
+            return None
         if "--no-gemm" not in self.mat_args and "--no-mat" not in self.mat_args and not getattr(self, "_gemm_checked", False):
             # the GEMM-from-VRAM path runs alone first: a driver that cannot run it must never cost the whole self-check
             self._gemm_checked = True
@@ -326,7 +337,9 @@ class EngineRunnerMixin:
                 self.log(f"[!] Hotspot reached the tuner's limit in the self-check ({self.short(r)}) – cooling down and "
                          "repeating it with the fans at full speed...")
                 try:
-                    self.p.smart_cooldown(60.0, 90)
+                    cooled = self.p.smart_cooldown(60.0, 90)
+                    if getattr(self, "_validating", False) and cooled is not True:
+                        return "too_hot"
                     return self.selfcheck()
                 finally:
                     self.p.smart_fan_boost(False)

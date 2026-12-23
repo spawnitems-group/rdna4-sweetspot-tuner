@@ -157,7 +157,9 @@ class SmartEngine(EngineRunnerMixin, EngineVoltageMixin, EngineVramMixin, Engine
             self.save_profile(probe={"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,
                                      "test": "applied (between tests)", "t": time.strftime("%Y-%m-%d %H:%M"),
                                      "ts": int(time.time())})
-        return self.p.smart_apply(self.uv, self.vram if self.vram_oc else None, self.cap)
+        self._apply_confirmed = False
+        self._apply_confirmed = self.p.smart_apply(self.uv, self.vram if self.vram_oc else None, self.cap) is True
+        return self._apply_confirmed
 
     def run(self, test, seconds, extra=None, label=None, hot=True):
         """v3.5.12 (Reddit, Fphreaky: "screen goes blank and only a restart salvages things" at the first memory step past
@@ -165,6 +167,8 @@ class SmartEngine(EngineRunnerMixin, EngineVoltageMixin, EngineVramMixin, Engine
         cannot recover (black screen, reboot). Then the next run hung at exactly the same step again. A marker with the
         values under test is written to the card profile before every test and removed after it; a marker left over at
         the next start = that test killed the system (see hang_guard())."""
+        if not getattr(self, "_apply_confirmed", True):
+            return {"verdict": "unusable", "note": "previous write not confirmed"}
         mark = (self.vram_oc and self.vram and self.vram > self.base_vram) or (self.uv or 0) < 0
         if mark:
             self.save_profile(probe={"uv": int(self.uv or 0), "vram": int(self.vram or 0) if self.vram_oc else 0,

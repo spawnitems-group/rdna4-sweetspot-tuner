@@ -1,5 +1,10 @@
 """UI translation (ar) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
 T = {
+    'Partial check only. A complete check needs at least 5 minutes.': 'فحص جزئي. يحتاج الفحص الكامل إلى 5 دقائق على الأقل.',
+    '{n} min plus warmup and cold tests. All seven stages are required.': '{n} دقيقة إضافة إلى الإحماء واختبارات البرودة. جميع المراحل السبع مطلوبة.',
+    'Previous settings restored and verified.': 'تمت استعادة الإعدادات السابقة والتحقق منها.',
+    'Active for this session. Automatic startup is off.': 'نشط لهذه الجلسة. التشغيل التلقائي معطل.',
+    'Apply the tested settings for this session?': 'هل تريد تطبيق الإعدادات المُختبرة لهذه الجلسة؟',
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS: أعلى سرعة. يرفع حد الطاقة و – مع «الأقصى» فقط – أعلى تردد (+100 / +200 / +300 MHz). يستهلك طاقة أكثر وترتفع حرارته. مناسب لاختبارات الأداء والألعاب التنافسية.',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': 'متوازن (موصى به): يقيس حد الطاقة × التردد ويختار أفضل سرعة لكل واط (أمثل طاقة-تأخير)، وأبطأ بحد أقصى 3 % من الممكن.',
     "Quiet & cool: least energy per frame. Lowers power limit and max clock – often a third less power and a much quieter fan, at most 10 % slower. The author's daily profile.": 'هادئ وبارد: أقل طاقة لكل إطار. يخفض حد الطاقة وأعلى تردد – غالبًا استهلاك أقل بالثلث ومروحة أهدأ بكثير، وأبطأ بحد أقصى 10 %. الإعداد اليومي للمؤلف.',

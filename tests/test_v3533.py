@@ -71,7 +71,7 @@ class TestStabilityReport(unittest.TestCase):
         self.assertIn("voltage -47 mV | memory 2768 MHz | power limit -10 %", t)
         self.assertIn("AMD driver 32.0.31044", t)
         self.assertIn("mixed screen", t)
-        self.assertIn("Every test ran without a single wrong result.", t)
+        self.assertIn("All required stages completed without a wrong result.", t)
 
     def test_fail_report_names_the_failing_test_and_the_fix(self):
         r = {"mode": "custom", "ok": False, "why": "graphics memory (near-full): 14 wrong results", "minutes": 10,
@@ -117,6 +117,8 @@ class TestValidateTally(unittest.TestCase):
         e.tool = "rdna4_stress"
         clock = _Clock()
         e.selfcheck = lambda: True
+        e.p.smart_cooldown = lambda *_a: True
+        e.p.confirm_profile = lambda *_a: True
         e.preheat = lambda *_a, **_k: {"verdict": "pass"}
         e.ai_probe = lambda _s: ("skip", "no ROCm")
 
@@ -124,7 +126,8 @@ class TestValidateTally(unittest.TestCase):
             clock.t += sec
             if test == fail_test:
                 return {"verdict": "fail", "errors": 7, "parts": {"vram": 7}, "hot_max": 88, "elapsed": sec}
-            return {"verdict": "pass", "hot_max": 80 + len(test), "hot_avg": 70, "clk_max": 3200, "pwr_avg": 300.4,
+            return {"verdict": "pass", "rc": 0, "test": test, "tool": "rdna4_stress", "ok": True, "checks": 10,
+                    "seconds": sec, "errors": 0, "pcie_errors": 0, "hang": False, "device_lost": False, "hot_max": 80 + len(test), "hot_avg": 70, "clk_max": 3200, "pwr_avg": 300.4,
                     "elapsed": sec, **({"vram_gbps": 641.5} if test == "vram" else {})}
         e.run = run
         return e, clock

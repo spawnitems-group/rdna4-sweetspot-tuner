@@ -1,5 +1,10 @@
 """UI translation (hi) of the RDNA 4 Sweet-Spot Tuner – generated from the English source texts in app_ui.py."""
 T = {
+    'Partial check only. A complete check needs at least 5 minutes.': 'आंशिक जाँच। पूरी जाँच के लिए कम से कम 5 मिनट चाहिए।',
+    '{n} min plus warmup and cold tests. All seven stages are required.': '{n} मिनट के अलावा वार्मअप और ठंडे GPU पर जाँच। सभी सात चरण ज़रूरी हैं।',
+    'Previous settings restored and verified.': 'पिछली सेटिंग बहाल करके जाँच ली गई हैं।',
+    'Active for this session. Automatic startup is off.': 'इस सत्र के लिए सक्रिय है। अपने आप शुरू होना बंद है।',
+    'Apply the tested settings for this session?': 'इस सत्र में जाँची गई सेटिंग लागू करें?',
     'Max FPS: highest speed. Raises the power limit and – only with "Maximum" – the max clock (+100 / +200 / +300 MHz). Uses more power and gets warmer. Good for benchmarks and competitive games.': 'Max FPS: सबसे तेज़ गति। पावर लिमिट बढ़ाता है और – केवल “अधिकतम” के साथ – अधिकतम क्लॉक भी (+100 / +200 / +300 MHz)। ज़्यादा बिजली लेता है और ज़्यादा गर्म होता है। बेंचमार्क और प्रतिस्पर्धी गेम के लिए अच्छा।',
     'Balanced (recommended): measures power limit × clock and picks the best speed per watt (energy-delay optimum) while staying at most 3 % slower than possible.': 'संतुलित (सुझावित): पावर लिमिट × क्लॉक मापकर प्रति वॉट सबसे अच्छी गति चुनता है (ऊर्जा-विलंब इष्टतम), संभव गति से अधिकतम 3 % धीमा।',
     "Quiet & cool: least energy per frame. Lowers power limit and max clock – often a third less power and a much quieter fan, at most 10 % slower. The author's daily profile.": 'शांत और ठंडा: प्रति फ़्रेम सबसे कम ऊर्जा। पावर लिमिट और अधिकतम क्लॉक घटाता है – अक्सर एक-तिहाई कम बिजली और बहुत शांत पंखा, अधिकतम 10 % धीमा। लेखक की रोज़ की प्रोफ़ाइल।',

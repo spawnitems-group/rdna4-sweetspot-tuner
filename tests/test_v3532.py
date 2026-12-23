@@ -44,21 +44,24 @@ class TestColdBootCheck(unittest.TestCase):
         """A crash during the test itself must still count, or a bad value could be tested forever."""
         s = _logon_script()
         cold = s[s.index("if ($v.coldboot_pending"):]
-        self.assertLess(cold.index("coldboot_attempts = [int]$v.coldboot_attempts + 1"), cold.index("& $stress --test"))
+        self.assertLess(cold.index("coldboot_attempts = [int]$v.coldboot_attempts + 1"), cold.index("Run-Worker $stress"))
         self.assertEqual(cold.count("coldboot_attempts = [int]$v.coldboot_attempts + 1"), 1)
 
     def test_failure_makes_values_safer_and_three_strikes_end_at_factory(self):
         cold = _logon_script()
         cold = cold[cold.index("if ($v.coldboot_pending"):]
-        self.assertIn("$rc -eq 2 -or $rc -eq 4", cold)
+        self.assertIn("$rc -eq 2 -and", cold)
+        self.assertIn("$rc -eq 4 -and", cold)
+        self.assertIn("$v.coldboot_tool_errors", cold)
         self.assertIn("$v.uv_mv = [math]::Min(0, $v.uv_mv + 10)", cold)
         self.assertIn("$v.vram_mhz - 25", cold)
-        self.assertIn("$v.coldboot_attempts -ge 3", cold)
+        self.assertIn("$v.coldboot_failures -ge 3", cold)
         self.assertIn("$v.last_apply = (Get-Date).ToString('o')", cold)   # its own driver reset is not healed twice
 
-    def test_runs_after_the_canary_is_gone(self):
+    def test_canary_covers_all_four_cold_stages(self):
         s = _logon_script()
-        self.assertLess(s.index("Remove-Item $canary -Force -ErrorAction SilentlyContinue"), s.index("if ($v.coldboot_pending"))
+        self.assertLess(s.index("New-Item -ItemType File -Path $canary"), s.index("if ($v.coldboot_pending"))
+        self.assertLess(s.index("Run-Worker $stress"), s.rindex("Remove-Item -LiteralPath $canary"))
 
     def test_reset_removes_the_stress_copy(self):
         self.assertIn('"rdna4_stress.exe"):', _read("app_ui.py"))

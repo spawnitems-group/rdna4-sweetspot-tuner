@@ -1,4 +1,8 @@
-"""RDNA 4 Sweet-Spot Tuner – desktop UI (tkinter only, no extra dependencies)."""
+"""v3 UI retained for migration and regression tests. Direct starts use the shared v4 client."""
+if __name__ == "__main__":
+    from sweetspot import main
+    raise SystemExit(main())
+
 import ctypes
 import json
 import re
@@ -25,7 +29,7 @@ import ui_checks
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "RDNA 4 Sweet-Spot Tuner"
-APP_VERSION = "v3.5.34"
+APP_VERSION = "v4.3.7"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/sweetspot-tuner"
@@ -68,11 +72,6 @@ THEMES = {
         "TIP_BORDER": "#344052",
         "TOGGLE_THUMB": "#061217",
         "TOGGLE_THUMB_OFF": "#94A0B2",
-        "LOGO_TOP": "#22D3EE",
-        "LOGO_LEFT": "#273142",
-        "LOGO_RIGHT": "#0E7490",
-        "LOGO_CORE_TOP": "#67E8F9",
-        "LOGO_CORE_LEFT": "#FB7185",
         "TITLEBAR_BGR": 0x000E0B09,
     },
     "light": {
@@ -110,11 +109,6 @@ THEMES = {
         "TIP_BORDER": "#344052",
         "TOGGLE_THUMB": "#FFFFFF",
         "TOGGLE_THUMB_OFF": "#FFFFFF",
-        "LOGO_TOP": "#0891B2",
-        "LOGO_LEFT": "#10151C",
-        "LOGO_RIGHT": "#0E7490",
-        "LOGO_CORE_TOP": "#E0F4F8",
-        "LOGO_CORE_LEFT": "#E11D48",
         "TITLEBAR_BGR": 0x00F9F7F6,
     },
 }
@@ -125,7 +119,6 @@ ACCENT = ACCENT_HI = ACCENT_INK = ACCENT_SOFT = ACCENT_SOFT_HI = PRIMARY_FG = ""
 LED_OK = LED_WARN = LED_BAD = DANGER_HI = LED_OFF = HALO_OK = HALO_WARN = HALO_BAD = ""
 LOG_BG = LOG_FG = TAG_OK = TAG_ERR = TAG_WARN = TAG_TELE = ""
 TIP_BG = TIP_FG = TIP_BORDER = TOGGLE_THUMB = TOGGLE_THUMB_OFF = ""
-LOGO_TOP = LOGO_LEFT = LOGO_RIGHT = LOGO_CORE_TOP = LOGO_CORE_LEFT = ""
 TITLEBAR_BGR = 0
 
 
@@ -523,7 +516,8 @@ TIPS = {
                  "(useful before an RMA)."),
     "chk_tuned": _("Tuned values: tests the values the tuner found – e.g. after a driver update or in summer."),
     "chk_custom": _("Own values: tests voltage / memory / power limit that you enter (e.g. from Adrenalin) without tuning."),
-    "chk_min": _("How long the stability check runs (minutes). 10–30 minutes is a good test; longer is more certain."),
+    "chk_min": _("How long the stability check runs (minutes). 10–30 minutes is a good test; longer is more certain.")
+               + " 2–4 min · " + _("Partial check only. A complete check needs at least 5 minutes."),
     "chk_start": _("Starts the stability check with the chosen values: every load pattern, hot, until the time is up or the "
                  "first wrong result. Afterwards the previous state is restored."),
     "own_uv": _("Voltage offset in mV, e.g. −60 (negative = undervolt)."),
@@ -545,26 +539,18 @@ TIPS = {
 
 
 class SpawnItemsLogo(tk.Canvas):
-    """Vector isometric cube logo matching spawnitems-group.gitlab.io."""
+    """Use the product export at native size, also in dialogs."""
 
     def __init__(self, parent, size=26, bg=None):
         bg = SURFACE if bg is None else bg
         super().__init__(parent, width=size, height=size, bg=bg, highlightthickness=0)
-        s = size
-        cx, cy = s * 0.5, s * 0.5
-        r = s * 0.44
-        dx, dy = r * 0.866, r * 0.5
-        # Top face (cyan/teal)
-        self.create_polygon(cx, cy - r, cx + dx, cy - dy, cx, cy, cx - dx, cy - dy, fill=LOGO_TOP, outline="")
-        # Left face (slate/charcoal)
-        self.create_polygon(cx - dx, cy - dy, cx, cy, cx, cy + r, cx - dx, cy + dy, fill=LOGO_LEFT, outline="")
-        # Right face (deep cyan/teal)
-        self.create_polygon(cx + dx, cy - dy, cx + dx, cy + dy, cx, cy + r, cx, cy, fill=LOGO_RIGHT, outline="")
-        # Subtle inner accent core
-        ir = r * 0.34
-        idx, idy = ir * 0.866, ir * 0.5
-        self.create_polygon(cx, cy - ir, cx + idx, cy - idy, cx, cy, cx - idx, cy - idy, fill=LOGO_CORE_TOP, outline="")
-        self.create_polygon(cx - idx, cy - idy, cx, cy, cx, cy + ir, cx - idx, cy + idy, fill=LOGO_CORE_LEFT, outline="")
+        png = _resource(os.path.join("assets", f"spawnitems_{size}.png"))
+        if png and os.path.isfile(png):
+            try:
+                self._img = tk.PhotoImage(master=self, file=png)
+                self.create_image(size // 2, size // 2, image=self._img)
+            except tk.TclError:
+                pass  # The title remains readable if the optional image is damaged.
 
 
 def _resource(rel):
@@ -1594,7 +1580,8 @@ class SweetSpotApp:
         self.skipped = set()
         self.set_phase("baseline")
         self.set_headline(_("Checking {what}").format(what=label),
-                          _("About {n} minutes. Every load pattern runs hot; nothing is tuned. Afterwards everything is as before.").format(n=minutes + 2))
+                          (_("Partial check only. A complete check needs at least 5 minutes.") if minutes < 5
+                           else _("{n} min plus warmup and cold tests. All seven stages are required.").format(n=minutes)))
         self.share_row.pack_forget()
         self.info_card.pack_forget()
         self.start_btn.config(state="normal", text=_("Stop"), command=self.stop_tuning,
@@ -1659,10 +1646,9 @@ class SweetSpotApp:
         if r.get("ok") is False:
             self.info_text.config(text=tips.get(r.get("mode"), ""))
         elif r.get("ok"):
-            self.info_text.config(text=_("Afterwards the previous state is active again (your tuned values if they are applied at "
-                                       "Windows start, otherwise factory)."))
+            self.info_text.config(text=_("Previous settings restored and verified."))
         else:
-            self.info_text.config(text=_("Nothing was changed."))
+            self.info_text.config(text=r.get("why", "") or _("Check not finished"))
         self.info_fan_link.pack_forget()
         if getattr(self, "report_link", None) is not None:
             self.report_link.destroy()
@@ -1675,9 +1661,23 @@ class SweetSpotApp:
         self.lastline.config(text="")
         if r.get("ok") and r.get("mode") == "custom" and messagebox.askyesno(
                 _("Keep these values?"), _("{uv} mV | memory {vram} | power limit {pl} % were stable.\n\nApply them now and at every Windows start?").format(
-                    uv=r.get('uv'), vram=r.get('vram') or _("factory"), pl=f"{r.get('power', 0):+d}")):
-            threading.Thread(target=lambda: self.tuner.keep_checked_values(), daemon=True).start()
-            self.set_headline(_("Own values applied"), _("They are active now and come back at every Windows start."))
+                    uv=r.get('uv'), vram=r.get('vram') or _("factory"), pl=f"{r.get('power', 0):+d}")
+                    if self.tuner.autostart else _("Apply the tested settings for this session?")):
+            tuner = self.tuner
+            self.lock(True)
+            def keep():
+                try:
+                    if not tuner.keep_checked_values():
+                        raise RuntimeError("Profile not confirmed.")
+                    message = (_("Own values applied"), _("They are active now and come back at every Windows start.")
+                               if tuner.autostart else _("Active for this session. Automatic startup is off."))
+                except Exception as exc:
+                    message = (_("Check not finished"), str(exc))
+                def done():
+                    self.lock(False)
+                    self.set_headline(*message)
+                self.root.after(0, done)
+            threading.Thread(target=keep, daemon=True).start()
 
     # ------------------------------------------------------------------ fan curve editor
     FAN_PRESETS = {"Quiet": [(40, 20), (55, 30), (68, 45), (80, 65), (90, 100)],
@@ -2391,13 +2391,8 @@ class SweetSpotApp:
         if self.is_running:
             return
         try:
-            cmd = [BRIDGE_EXE]
-            uid = self._gpu_id()
-            if uid is not None:
-                cmd += ["--gpu", str(uid)]
-            subprocess.run(cmd + ["--reset"], capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
-            for task in ("RDNA4_SweetSpot_AutoApply", "RX9070XT_SweetSpot_AutoApply"):
-                subprocess.run(["schtasks", "/Delete", "/TN", task, "/F"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+            tuner = RDNA4AutoTuner(gpu_id=self._gpu_id(), pci_bus=self._pci_bus(), log_callback=self.write_log)
+            tuner.factory_reset_and_disable()
             for fn in ("apply_sweetspot.ps1", "rdna4_adlx_bridge.exe", "rdna4_stress.exe"):      # v3.5.30: admin-only copy of the logon files
                 try:
                     os.remove(os.path.join(SECURE_DIR, fn))
@@ -2423,7 +2418,9 @@ class SweetSpotApp:
             self.write_log("[OK] GPU reset to factory values. Logon tasks removed.")
             self.set_headline(_("Back to factory settings"), _("Your card runs exactly as it came from the factory. Nothing is applied at Windows start."))
         except Exception as e:
-            self.write_log(f"[ERROR] Reset failed: {e}")
+            self.set_phase(None)
+            self.set_headline(_("Check not finished"), str(e))
+            self.write_log(f"[ERROR] Reset incomplete: {e}")
 
     # ------------------------------------------------------------------ help (v3.5.33): quick start + common problems
     HELP_DOCS = GITLAB_REPO_URL + "/-/blob/main/docs/"
@@ -2537,7 +2534,7 @@ class SweetSpotApp:
             messagebox.showinfo(_("Log file"), _("No tuner_debug.log yet. Start a tuning run first."))
 
 
-if __name__ == "__main__":
+def legacy_window():
     if os.name == "nt":
         try:   # own taskbar identity -> Windows shows our icon (not python.exe's / Tk's) and groups the windows together
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SpawnItems.RDNA4SweetSpotTuner")

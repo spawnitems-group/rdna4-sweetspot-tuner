@@ -119,7 +119,8 @@ class TestV3534(unittest.TestCase):
         seen_cmds = []
         class _DummyProc:
             returncode = 0
-            stdout = type("S", (), {"read": lambda self: '{"ok":true,"errors":0}'})()
+            def wait(self, timeout=None): return 0
+            stdout = type("S", (), {"close": lambda self: None, "read": lambda self: '{"ok":true,"errors":0}'})()
             def poll(self):
                 return 0
         def fake_popen(args, **_kw):
@@ -151,9 +152,12 @@ class TestV3534(unittest.TestCase):
         eng.selfcheck = lambda: True
         eng.preheat = lambda _lbl: {"verdict": "pass"}
         eng.ai_probe = lambda _s: ("skip", "no ai")
+        eng.p.smart_cooldown = lambda *_a: True
+        eng.p.confirm_profile = lambda *_a: True
         def fake_run(test, sec, extra=None, label=None, hot=True):
             ran.append(test)
-            return {"verdict": "pass", "vram_gbps": 680.0, "clk_max": 3100, "pwr_avg": 200.0, "hot_avg": 65, "hot_max": 75, "elapsed": 1.0}
+            return {"verdict": "pass", "rc": 0, "test": test, "tool": "rdna4_stress", "ok": True, "checks": 10,
+                    "seconds": sec, "errors": 0, "pcie_errors": 0, "hang": False, "device_lost": False, "elapsed": sec}
         eng.run = fake_run
         now = [1000.0]
         def fake_time():
@@ -161,7 +165,7 @@ class TestV3534(unittest.TestCase):
                 now[0] = 99999.0
             return now[0]
         with patch("time.time", side_effect=fake_time):
-            out = eng.validate(uv=-50, vram=2700, power=0, minutes=2)
+            out = eng.validate(uv=-50, vram=2700, power=0, minutes=5)
         self.assertTrue(out["ok"])
         self.assertIn("varload", ran)
         self.assertIn("idlejump", ran)
@@ -196,8 +200,9 @@ class TestV3534(unittest.TestCase):
         with open(os.path.join(ROOT, "autotuner_linux.py"), encoding="utf-8") as f:
             src = f.read()
         self.assertIn("coldboot_pending", src)
-        self.assertIn("idlejump", src)
-        self.assertIn("Cold-boot check passed", src)
+        self.assertIn("sys.exit(linux_boot(", src)
+        from gpu_evidence import COLD_PLAN
+        self.assertEqual([name for name, _ in COLD_PLAN], ["boost", "idlejump", "vram", "gfxburst"])
 
     def test_preflight_knows_llm_and_adlx_polling_tools(self):
         for k in ("llama-server", "fancontrol", "hwinfo64"):
@@ -213,7 +218,7 @@ class TestV3534(unittest.TestCase):
 
         with open(os.path.join(ROOT, "rdna4_stress.cpp"), encoding="utf-8") as f:
             stress = f.read()
-        self.assertIn('"1.8.6"', stress)
+        self.assertIn('"1.8.7"', stress)
         self.assertIn("static void t_varload", stress)
         self.assertIn("static void t_idlejump", stress)
 

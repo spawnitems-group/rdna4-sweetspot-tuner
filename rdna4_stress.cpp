@@ -48,7 +48,7 @@
 #include <thread>
 #include <vector>
 
-static const char* TOOL_VERSION = "1.8.6";
+static const char* TOOL_VERSION = "1.8.7";
 
 // ------------------------------------------------------------------------------------------------ small helpers
 using Clock = std::chrono::steady_clock;
@@ -129,7 +129,7 @@ static std::string jesc(const std::string& s) {
 }
 [[noreturn]] static void finish(int code) {
     Result& r = g_res;
-    std::string j = "{\"tool\":\"rdna4_stress\",\"version\":\"" + std::string(TOOL_VERSION) + "\",\"test\":\"" + jesc(r.test) + "\"";
+    std::string j = "{\"tool\":\"rdna4_stress\",\"protocol\":2,\"version\":\"" + std::string(TOOL_VERSION) + "\",\"test\":\"" + jesc(r.test) + "\"";
     char buf[512];
     std::snprintf(buf, sizeof buf, ",\"ok\":%s,\"errors\":%llu,\"checks\":%llu,\"seconds\":%.2f,\"device_lost\":%s,\"hang\":%s,"
                   "\"gops\":%.3f,\"vram_gbps\":%.2f,\"vram_gb\":%.2f,\"pcie_gbps\":%.2f,\"pcie_errors\":%llu,\"rt\":\"%s\",\"mat\":\"%s\",\"gemm\":\"%s\",\"gfx\":\"%s\"",
@@ -137,8 +137,15 @@ static std::string jesc(const std::string& s) {
                   r.device_lost ? "true" : "false", r.hang ? "true" : "false", r.gops, r.vram_gbps, r.vram_gb, r.pcie_gbps,
                   (unsigned long long)r.pcie_errors, r.rt.c_str(), r.mat.c_str(), r.gemm.c_str(), r.gfx.c_str());
     j += buf;
+    // Aggregate duplicate slices. A JSON consumer must never lose errors from an earlier slice.
+    std::vector<std::pair<std::string, uint64_t>> grouped;
+    for (const auto& part : r.parts) {
+        auto existing = std::find_if(grouped.begin(), grouped.end(), [&](const auto& prior){ return prior.first == part.first; });
+        if (existing == grouped.end()) grouped.push_back(part);
+        else existing->second += part.second;
+    }
     j += ",\"parts\":{";
-    for (size_t i = 0; i < r.parts.size(); ++i) j += (i ? "," : "") + std::string("\"") + jesc(r.parts[i].first) + "\":" + std::to_string(r.parts[i].second);
+    for (size_t i = 0; i < grouped.size(); ++i) j += (i ? "," : "") + std::string("\"") + jesc(grouped[i].first) + "\":" + std::to_string(grouped[i].second);
     j += "},\"bands\":[";
     for (size_t i = 0; i < r.bands.size(); ++i) { std::snprintf(buf, sizeof buf, "%s[%.1f,%llu]", i ? "," : "", r.bands[i].first, (unsigned long long)r.bands[i].second); j += buf; }
     j += "]";
@@ -232,7 +239,6 @@ static void create_context(bool want_rt, int req_pci_bus = -1, const std::string
     // Query PCI bus per device: VK_EXT_pci_bus_info (Linux/RADV) or AMD Windows deviceUUID (bytes [4]=bus when driverUUID=="AMD-WIN-DRV")
     struct DevCand { VkPhysicalDeviceProperties p{}; int bus = -1; uint64_t vram = 0; };
     std::vector<DevCand> cands(n);
-    bool any_bus = false;
     for (uint32_t i = 0; i < n; ++i) {
         vkGetPhysicalDeviceProperties(pds[i], &cands[i].p);
         uint32_t dne = 0;
@@ -258,7 +264,6 @@ static void create_context(bool want_rt, int req_pci_bus = -1, const std::string
                 }
             }
         }
-        if (cands[i].bus >= 0) any_bus = true;
         VkPhysicalDeviceMemoryProperties mp{};
         vkGetPhysicalDeviceMemoryProperties(pds[i], &mp);
         for (uint32_t h = 0; h < mp.memoryHeapCount; ++h)
@@ -271,8 +276,9 @@ static void create_context(bool want_rt, int req_pci_bus = -1, const std::string
         const auto& p = cands[i].p;
         int bus = cands[i].bus;
         uint64_t vram = cands[i].vram;
-        if (req_pci_bus >= 0 && any_bus) {
-            if (bus != req_pci_bus) continue;
+        if (req_pci_bus >= 0) {
+            if (bus != req_pci_bus || p.vendorID != 0x1002 || p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) continue;
+            if (best >= 0) fail_init("ambiguous AMD GPU selection, duplicate PCI bus");
             int score = (p.vendorID == 0x1002 ? 4 : 0) + (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 0) + (p.apiVersion >= VK_API_VERSION_1_2 ? 1 : 0);
             if (score > best_score || (score == best_score && vram > best_vram)) { best = (int)i; best_score = score; best_bus = bus; best_vram = vram; }
             continue;
@@ -1519,17 +1525,18 @@ static void t_vram(double seconds, bool heat) {
 static void info_json() {
     char b[1024];
     std::snprintf(b, sizeof b, "{\"gpu\":\"%s\",\"vendor\":%u,\"device_id\":%u,\"pci_bus\":%d,\"driver\":%u,\"api\":\"%u.%u.%u\",\"cus\":%u,"
-                  "\"cus_exact\":%s,\"vram_total_gb\":%.2f,\"vram_budget_gb\":%.2f,\"vram_used_gb\":%.2f,\"ray_query\":%s,"
+                  "\"cus_exact\":%s,\"vram_total_gb\":%.2f,\"vram_budget_gb\":%.2f,\"vram_used_gb\":%.2f,\"memory_budget\":%s,\"ray_query\":%s,"
                   "\"fp16\":%s,\"matrix_cores\":%s,\"gemm\":%s,\"gpu_timestamps\":%s}",
                   jesc(C.props.deviceName).c_str(), C.props.vendorID, C.props.deviceID, C.pci_bus, C.props.driverVersion,
                   VK_API_VERSION_MAJOR(C.props.apiVersion), VK_API_VERSION_MINOR(C.props.apiVersion), VK_API_VERSION_PATCH(C.props.apiVersion),
                   C.cus, C.has_amd_core ? "true" : "false", C.vram_total / 1073741824.0, C.vram_budget / 1073741824.0,
-                  C.vram_usage / 1073741824.0, C.rt_supported ? "true" : "false", C.has_f16 ? "true" : "false",
+                  C.vram_usage / 1073741824.0, C.has_budget ? "true" : "false", C.rt_supported ? "true" : "false", C.has_f16 ? "true" : "false",
                   C.has_coop ? "true" : "false", C.has_gemm ? "true" : "false", C.ts_ok ? "true" : "false");
     g_info_json = b;
 }
 
 int main(int argc, char** argv) {
+    bool seeded = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto val = [&](double& d) { if (i + 1 < argc) d = std::atof(argv[++i]); };
@@ -1539,7 +1546,7 @@ int main(int argc, char** argv) {
         else if (a == "--fill") val(O.fill);
         else if (a == "--fill-gb") val(O.fill_gb);
         else if (a == "--focus") val(O.focus);
-        else if (a == "--seed" && i + 1 < argc) g_rng ^= std::strtoull(argv[++i], nullptr, 10) * 0x9E3779B97F4A7C15ull;
+        else if (a == "--seed" && i + 1 < argc) { seeded = true; g_rng ^= std::strtoull(argv[++i], nullptr, 10) * 0x9E3779B97F4A7C15ull; }
         else if (a == "--rt-tris" && i + 1 < argc) O.rt_tris = (uint32_t)std::max(1000L, std::atol(argv[++i]));
         else if (a == "--no-rt") O.rt = false;
         else if (a == "--no-mat") O.mat = false;
@@ -1560,7 +1567,7 @@ int main(int argc, char** argv) {
         }
     }
     g_res.test = O.test;
-    g_rng ^= (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    if (!seeded) g_rng ^= (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
     for (int k = 0; k < 8; ++k) rnd();
 
     load_vulkan();
@@ -1569,6 +1576,7 @@ int main(int argc, char** argv) {
     info_json();
     g_res.rt = !O.rt ? "disabled" : (!C.rt_supported ? "unsupported" : (need_rt ? "ready" : "not-run"));
     if (O.test == "info") finish(0);
+    if (O.pci_bus >= 0 && C.has_budget && C.vram_usage >= C.vram_budget) fail_init("GPU memory budget exhausted");
 
     double t0 = now_s();
     A.init();
@@ -1681,6 +1689,9 @@ int main(int argc, char** argv) {
         int k = 0;
         while (now_s() < t_end && (O.keep_going || total_errors() == 0)) {
             double left = std::min(slice, t_end - now_s());
+            // v1.8.7: the first round always completes. With 4 s slices a 75 s run ended at step 19 and never
+            // reached gfxburst and varload. Dividing the remaining time also absorbs slices that overran.
+            if (k < 25) left = std::min(left, (t_end - now_s()) / (25 - k));
             switch (k++ % 25) {   // aicycle gets 3 of 25 slices; varload covers mid-curve V/F bins
                 case 0: part("boost", left, t_boost); break;
                 case 1: part("transient", left, t_transient); break;
@@ -1707,7 +1718,7 @@ int main(int argc, char** argv) {
 
     g_res.seconds = now_s() - t0;
     g_res.errors = total_errors();
-    g_res.checks = A.checks() + T.checks() + X.checks() + (R.ready ? R.checks() : 0) + M.checks() + G.checks();
+    g_res.checks = (uint64_t)A.checks() + T.checks() + X.checks() + (R.ready ? R.checks() : 0) + M.checks() + G.checks();
     g_res.gops = A.done_ops / std::max(1e-6, g_res.seconds) / 1e9;
     if (g_res.errors) {
         g_res.ok = false;

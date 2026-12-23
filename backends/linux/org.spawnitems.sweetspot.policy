@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <vendor>SpawnItems</vendor>
+  <action id="org.spawnitems.sweetspot.tune">
+    <description>Change AMD GPU tuning settings for a supervised SweetSpot session</description>
+    <description xml:lang="de">AMD-GPU-Einstellungen für eine überwachte SweetSpot-Sitzung ändern</description>
+    <message>Administrator authentication is required to tune the AMD GPU.</message>
+    <message xml:lang="de">Die AMD-GPU-Abstimmung erfordert die Bestätigung durch einen Administrator.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
